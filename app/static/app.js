@@ -937,7 +937,44 @@ function openPrintDialog(savedProject = null) {
   $("printDialog").showModal();
 }
 
-async function triggerBrowserPrint(pdfBlob) {
+async function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const res = String(reader.result || "");
+      resolve(res.includes(",") ? res.split(",")[1] : res);
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function saveBlobFile(blob, filename) {
+  if (window.pywebview?.api?.save_file) {
+    const b64 = await blobToBase64(blob);
+    const out = await window.pywebview.api.save_file(filename, b64);
+    if (out?.ok) showToast(`Saved ${out.filename}`);
+    else if (!out?.cancelled) showToast(`Save failed: ${out?.error || "Error"}`);
+    return;
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  showToast(`Downloaded ${filename}`);
+}
+
+async function triggerBrowserPrint(pdfBlob, filename = "PXL_PRINT.pdf") {
+  if (window.pywebview?.api?.open_pdf_external) {
+    const b64 = await blobToBase64(pdfBlob);
+    const out = await window.pywebview.api.open_pdf_external(filename, b64);
+    if (out?.ok) showToast("Opened PDF in Preview for system printing");
+    else showToast(`Could not open Preview: ${out?.error || "Error"}`);
+    return;
+  }
   const url = URL.createObjectURL(pdfBlob);
   const frame = $("browserPrintFrame");
   frame.src = url;
@@ -1375,14 +1412,7 @@ async function downloadFromEndpoint(url, payload, fallbackFilename) {
   const cd = res.headers.get("Content-Disposition") || "";
   const match = cd.match(/filename="([^"]+)"/);
   const filename = match ? match[1] : fallbackFilename;
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-  showToast(`Downloaded ${filename}`);
+  await saveBlobFile(blob, filename);
 }
 
 function openCutConfirm(title, details, onConfirm) {
@@ -1764,9 +1794,13 @@ function bindEvents() {
     executeDirectPrint();
   });
 
-  $("btnPrintDownloadPdf").addEventListener("click", () => {
+  $("btnPrintDownloadPdf").addEventListener("click", async () => {
     if (state.pendingPrintProject) {
-      window.location.href = `/api/projects/${state.pendingPrintProject.id}/pdf`;
+      const res = await fetch(`/api/projects/${state.pendingPrintProject.id}/pdf`);
+      if (res.ok) {
+        const blob = await res.blob();
+        await saveBlobFile(blob, `${state.pendingPrintProject.name}_PRINT.pdf`);
+      }
     } else {
       const p = getPayload();
       downloadFromEndpoint("/api/export/pdf", p, `${p.job_name}_PRINT.pdf`);
@@ -1929,13 +1963,8 @@ function bindEvents() {
         return;
       }
       const blob = await res.blob();
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = file.name.replace(/\.plt$/i, "") + "_adjusted.plt";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      showToast("Downloaded adjusted .plt");
+      const fname = file.name.replace(/\.plt$/i, "") + "_adjusted.plt";
+      await saveBlobFile(blob, fname);
       return;
     }
 

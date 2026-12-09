@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import sys
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -56,7 +57,10 @@ def _resolve_data_dir() -> Path:
 
 
 APP_DIR = Path(__file__).resolve().parent
-STATIC_DIR = APP_DIR / "static"
+if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    STATIC_DIR = Path(sys._MEIPASS) / "app" / "static"
+else:
+    STATIC_DIR = APP_DIR / "static"
 DATA_DIR = _resolve_data_dir()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 SETTINGS_FILE = DATA_DIR / "settings.json"

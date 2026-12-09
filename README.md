@@ -20,6 +20,31 @@ A fast, self-hosted, cross-platform Print & Cut studio for **Siser Romeo (24")**
 
 ---
 
+## Desktop App (macOS & Windows)
+
+PXL Print & Cut can run as a native desktop window (via `pywebview` + PyInstaller) with native Save File dialogs, Preview/OS PDF opening, and automatic LAN printer/cutter discovery.
+
+### Build macOS `.app` & `.dmg` Locally
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-desktop.txt
+bash scripts/build_mac.sh
+```
+
+Output: `dist/PXL Print & Cut.app` and `dist/PXL-Print-Cut-macOS-arm64.dmg`.
+
+### Automated macOS & Windows Releases
+
+Push a version tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) or run the **Build Desktop Releases** GitHub Action manually to build and attach both `PXL-Print-Cut-macOS-arm64.dmg` and `PXL-Print-Cut-Windows-x64.zip` to a GitHub Release.
+
+> **First-launch note (unsigned indie builds):**
+> - **macOS:** If Gatekeeper blocks the first launch, go to **System Settings → Privacy & Security → Open Anyway** (or run `xattr -cr "/Applications/PXL Print & Cut.app"`).
+> - **Windows:** If SmartScreen prompts, click **More info → Run anyway**.
+
+---
+
 ## Quick Start (Docker)
 
 ```bash
