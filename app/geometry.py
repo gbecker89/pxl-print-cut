@@ -1,0 +1,993 @@
+"""Geometry, sheet/panel auto-packing, box targeting, vector PDF, and Siser Romeo PLT generation."""
+
+from __future__ import annotations
+
+import io
+import math
+from dataclasses import dataclass, field
+from typing import Dict, List, Literal, Optional, Tuple
+
+from PIL import Image, ImageOps
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen import canvas as pdf_canvas
+
+# Physical constants
+PT_PER_IN = 72.0
+MM_PER_IN = 25.4
+HPGL_PER_IN = 1016.0  # 40 units/mm * 25.4 mm/in
+
+ShapeType = Literal["circle", "oval", "rect", "rounded_rect"]
+PackMode = Literal["auto", "grid", "grid_rot", "hex_h", "hex_v"]
+SplitMode = Literal["none", "manual", "box"]
+
+
+@dataclass
+class SheetSpec:
+    sheet_w: float = 13.0
+    sheet_h: float = 19.0
+    top_band: float = 1.5        # Matless top roller grip zone (in)
+    margin_left: float = 0.15    # Printable/safe left margin (in)
+    margin_right: float = 0.15   # Printable/safe right margin (in)
+    margin_bottom: float = 0.15  # Printable/safe bottom margin (in)
+    mark_buffer_mm: float = 0.5  # Buffer between bleed/cut bbox and L-mark centerline (mm)
+    mark_length_mm: float = 7.0  # Siser Romeo L-mark arm length (mm)
+    mark_stroke_mm: float = 1.0  # Siser Romeo L-mark stroke thickness (mm)
+    show_corner_arrow: bool = True
+
+
+@dataclass
+class SplitSpec:
+    mode: SplitMode = "none"
+    split_rows: int = 1          # Horizontal panels (1 = unsplit, 2 = 2 halves, 3 = 3 strips)
+    split_cols: int = 1          # Vertical panels (1 = unsplit, 2 = 2 columns)
+    gutter_in: float = 0.25      # Trimmer gutter gap between adjacent panels (in)
+    box_w: float = 14.0          # Target box inside width (in)
+    box_h: float = 10.0          # Target box inside height (in)
+    box_clearance: float = 0.25  # Slide-in clearance per dimension (in)
+    trim_ticks: bool = True      # Draw faint gray edge trim ticks along gutter centerlines
+
+
+@dataclass
+class LabelSpec:
+    shape: ShapeType = "circle"
+    width: float = 3.1           # Finished cut width (in) — diameter for circle
+    height: float = 3.1          # Finished cut height (in) — ignored for circle
+    corner_radius: float = 0.25  # Rounded rect corner radius (in)
+    bleed: float = 0.0           # Bleed outside cut line (in)
+    gap: float = 0.06            # Minimum gap between finished cut lines (in)
+    pack_mode: PackMode = "auto"
+
+
+@dataclass
+class CalibrationSpec:
+    scale_x: float = 1.0         # Width scale multiplier (carriage axis)
+    scale_y: float = 1.0         # Height scale multiplier (feed axis)
+    offset_x_mm: float = 0.0     # Fine cut shift along carriage axis (mm)
+    offset_y_mm: float = 0.0     # Fine cut shift along feed axis (mm)
+    overcut_mm: float = 0.5      # Blade loop overcut (mm)
+
+
+@dataclass
+class PanelRect:
+    row: int
+    col: int
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+
+@dataclass
+class Slot:
+    index: int
+    cx: float       # Center X from sheet left (in)
+    cy: float       # Center Y from sheet bottom (in)
+    w: float        # Effective finished width on sheet (in)
+    h: float        # Effective finished height on sheet (in)
+    rotated: bool   # True if label was rotated 90 deg for packing
+    enabled: bool = True
+    art_id: Optional[str] = None
+    panel_row: int = 0
+    panel_col: int = 0
+
+
+@dataclass
+class SplitResult:
+    mode_used: str
+    rows: int
+    cols: int
+    gutter_in: float
+    panels: List[PanelRect]
+    horiz_cuts: List[float]   # Y coords (in from bottom) for horizontal trimmer slices
+    vert_cuts: List[float]    # X coords (in from left) for vertical trimmer slices
+    piece_w: float            # Resulting trimmed piece width (in)
+    piece_h: float            # Resulting trimmed piece height (in)
+    trim_top_band: bool       # True if top roller band should be trimmed to hit piece_h
+    summary: str
+
+
+@dataclass
+class LayoutResult:
+    mode_used: str
+    candidates: List[Dict[str, object]]
+    slots: List[Slot]
+    # Registration mark centerline box (in inches from sheet bottom-left)
+    mark_left: float
+    mark_bottom: float
+    mark_right: float
+    mark_top: float
+    usable_left: float
+    usable_bottom: float
+    usable_right: float
+    usable_top: float
+    split: SplitResult
+
+    @property
+    def mark_w(self) -> float:
+        return max(0.0, self.mark_right - self.mark_left)
+
+    @property
+    def mark_h(self) -> float:
+        return max(0.0, self.mark_top - self.mark_bottom)
+
+
+def _effective_dims(label: LabelSpec, rotated: bool = False) -> Tuple[float, float]:
+    if label.shape == "circle":
+        return (label.width, label.width)
+    if rotated:
+        return (label.height, label.width)
+    return (label.width, label.height)
+
+
+def _pack_grid(
+    usable_w: float, usable_h: float, w: float, h: float, gap: float, rotated: bool
+) -> List[Tuple[float, float, float, float, bool]]:
+    if w <= 0 or h <= 0 or w > usable_w + 1e-6 or h > usable_h + 1e-6:
+        return []
+    cols = max(0, int(math.floor((usable_w + gap + 1e-6) / (w + gap))))
+    rows = max(0, int(math.floor((usable_h + gap + 1e-6) / (h + gap))))
+    if cols == 0 or rows == 0:
+        return []
+    total_w = cols * w + (cols - 1) * gap
+    total_h = rows * h + (rows - 1) * gap
+    ox = (usable_w - total_w) / 2.0
+    oy = (usable_h - total_h) / 2.0
+    pts = []
+    for r in range(rows):
+        for c in range(cols):
+            cx = ox + c * (w + gap) + w / 2.0
+            cy = oy + r * (h + gap) + h / 2.0
+            pts.append((cx, cy, w, h, rotated))
+    return pts
+
+
+def _pack_hex_horizontal(
+    usable_w: float, usable_h: float, w: float, h: float, gap: float, rotated: bool
+) -> List[Tuple[float, float, float, float, bool]]:
+    """Staggered horizontal rows (great for circles/ovals)."""
+    if w <= 0 or h <= 0 or w > usable_w + 1e-6 or h > usable_h + 1e-6:
+        return []
+    dx = w + gap
+    dy = (h + gap) * (math.sqrt(3.0) / 2.0)
+
+    best: List[Tuple[float, float, float, float, bool]] = []
+    for stagger_parity in (1, 0):
+        pts: List[Tuple[float, float, float, float, bool]] = []
+        r = 0
+        while True:
+            cy = h / 2.0 + r * dy
+            if cy + h / 2.0 > usable_h + 1e-6:
+                break
+            offset_x = (dx / 2.0) if (r % 2 == stagger_parity) else 0.0
+            c = 0
+            while True:
+                cx = w / 2.0 + offset_x + c * dx
+                if cx + w / 2.0 > usable_w + 1e-6:
+                    break
+                pts.append((cx, cy, w, h, rotated))
+                c += 1
+            r += 1
+        if len(pts) > len(best):
+            best = pts
+
+    if not best:
+        return []
+    min_x = min(p[0] - p[2] / 2.0 for p in best)
+    max_x = max(p[0] + p[2] / 2.0 for p in best)
+    min_y = min(p[1] - p[3] / 2.0 for p in best)
+    max_y = max(p[1] + p[3] / 2.0 for p in best)
+    sx = (usable_w - (max_x - min_x)) / 2.0 - min_x
+    sy = (usable_h - (max_y - min_y)) / 2.0 - min_y
+    return [(cx + sx, cy + sy, cw, ch, rot) for (cx, cy, cw, ch, rot) in best]
+
+
+def _pack_hex_vertical(
+    usable_w: float, usable_h: float, w: float, h: float, gap: float, rotated: bool
+) -> List[Tuple[float, float, float, float, bool]]:
+    """Staggered vertical columns (often maximizes tall-sheet circle yield)."""
+    if w <= 0 or h <= 0 or w > usable_w + 1e-6 or h > usable_h + 1e-6:
+        return []
+    dy = h + gap
+    dx = (w + gap) * (math.sqrt(3.0) / 2.0)
+
+    best: List[Tuple[float, float, float, float, bool]] = []
+    for stagger_parity in (1, 0):
+        pts: List[Tuple[float, float, float, float, bool]] = []
+        c = 0
+        while True:
+            cx = w / 2.0 + c * dx
+            if cx + w / 2.0 > usable_w + 1e-6:
+                break
+            offset_y = (dy / 2.0) if (c % 2 == stagger_parity) else 0.0
+            r = 0
+            while True:
+                cy = h / 2.0 + offset_y + r * dy
+                if cy + h / 2.0 > usable_h + 1e-6:
+                    break
+                pts.append((cx, cy, w, h, rotated))
+                r += 1
+            c += 1
+        if len(pts) > len(best):
+            best = pts
+
+    if not best:
+        return []
+    min_x = min(p[0] - p[2] / 2.0 for p in best)
+    max_x = max(p[0] + p[2] / 2.0 for p in best)
+    min_y = min(p[1] - p[3] / 2.0 for p in best)
+    max_y = max(p[1] + p[3] / 2.0 for p in best)
+    sx = (usable_w - (max_x - min_x)) / 2.0 - min_x
+    sy = (usable_h - (max_y - min_y)) / 2.0 - min_y
+    return [(cx + sx, cy + sy, cw, ch, rot) for (cx, cy, cw, ch, rot) in best]
+
+
+def _pack_panel_candidates(
+    panel_w: float, panel_h: float, label: LabelSpec
+) -> Dict[str, Tuple[str, List[Tuple[float, float, float, float, bool]]]]:
+    eff_gap = max(0.0, label.gap)
+    w0, h0 = _effective_dims(label, rotated=False)
+    w90, h90 = _effective_dims(label, rotated=True)
+
+    cands: Dict[str, Tuple[str, List[Tuple[float, float, float, float, bool]]]] = {}
+    cands["grid"] = ("Grid", _pack_grid(panel_w, panel_h, w0, h0, eff_gap, False))
+
+    if label.shape != "circle" and abs(w0 - h0) > 1e-4:
+        cands["grid_rot"] = ("Grid (90°)", _pack_grid(panel_w, panel_h, w90, h90, eff_gap, True))
+
+    if label.shape in ("circle", "oval"):
+        cands["hex_h"] = ("Hex (Rows)", _pack_hex_horizontal(panel_w, panel_h, w0, h0, eff_gap, False))
+        cands["hex_v"] = ("Hex (Columns)", _pack_hex_vertical(panel_w, panel_h, w0, h0, eff_gap, False))
+        if label.shape == "oval" and abs(w0 - h0) > 1e-4:
+            hex_h_rot = _pack_hex_horizontal(panel_w, panel_h, w90, h90, eff_gap, True)
+            if len(hex_h_rot) > len(cands["hex_h"][1]):
+                cands["hex_h"] = ("Hex Rows (90°)", hex_h_rot)
+            hex_v_rot = _pack_hex_vertical(panel_w, panel_h, w90, h90, eff_gap, True)
+            if len(hex_v_rot) > len(cands["hex_v"][1]):
+                cands["hex_v"] = ("Hex Cols (90°)", hex_v_rot)
+    return cands
+
+
+def _choose_pack_mode(
+    cands: Dict[str, Tuple[str, List[Tuple[float, float, float, float, bool]]]],
+    requested_mode: str,
+) -> str:
+    if requested_mode != "auto" and requested_mode in cands:
+        return requested_mode
+    tie_order = {"grid": 0, "grid_rot": 1, "hex_v": 2, "hex_h": 3}
+    return max(cands.keys(), key=lambda k: (len(cands[k][1]), -tie_order.get(k, 9)))
+
+
+def _build_grid_panels(
+    usable_left: float,
+    usable_bottom: float,
+    usable_w: float,
+    usable_h: float,
+    rows: int,
+    cols: int,
+    gutter: float,
+    sheet: SheetSpec,
+    trim_right_x: Optional[float] = None,
+    trim_top_y: Optional[float] = None,
+) -> SplitResult:
+    rows = max(1, rows)
+    cols = max(1, cols)
+    eff_gutter = max(0.0, gutter) if (rows > 1 or cols > 1) else 0.0
+
+    panel_w = max(0.0, (usable_w - (cols - 1) * eff_gutter) / cols)
+    panel_h = max(0.0, (usable_h - (rows - 1) * eff_gutter) / rows)
+
+    panels: List[PanelRect] = []
+    for r in range(rows):
+        y0 = usable_bottom + r * (panel_h + eff_gutter)
+        y1 = y0 + panel_h
+        for c in range(cols):
+            x0 = usable_left + c * (panel_w + eff_gutter)
+            x1 = x0 + panel_w
+            panels.append(PanelRect(row=r, col=c, x0=x0, y0=y0, x1=x1, y1=y1))
+
+    horiz_cuts: List[float] = []
+    for r in range(1, rows):
+        y_cut = usable_bottom + r * panel_h + (r - 0.5) * eff_gutter
+        horiz_cuts.append(y_cut)
+
+    vert_cuts: List[float] = []
+    for c in range(1, cols):
+        x_cut = usable_left + c * panel_w + (c - 0.5) * eff_gutter
+        vert_cuts.append(x_cut)
+
+    if trim_right_x is not None and trim_right_x < sheet.sheet_w - 0.05:
+        vert_cuts.append(trim_right_x)
+    trim_top_band = False
+    if trim_top_y is not None and trim_top_y < sheet.sheet_h - 0.05:
+        horiz_cuts.append(trim_top_y)
+        trim_top_band = True
+
+    # Calculate max physical cut piece size
+    x_bounds = [0.0] + sorted(vert_cuts) + ([sheet.sheet_w] if trim_right_x is None else [])
+    y_bounds = [0.0] + sorted(horiz_cuts) + ([sheet.sheet_h] if trim_top_y is None else [])
+    piece_w = max(x_bounds[i + 1] - x_bounds[i] for i in range(len(x_bounds) - 1)) if len(x_bounds) > 1 else sheet.sheet_w
+    piece_h = max(y_bounds[i + 1] - y_bounds[i] for i in range(len(y_bounds) - 1)) if len(y_bounds) > 1 else sheet.sheet_h
+
+    piece_count = rows * cols
+    if piece_count == 1 and not horiz_cuts and not vert_cuts:
+        summary = f'Full sheet ({sheet.sheet_w:.2f}" × {sheet.sheet_h:.2f}")'
+    else:
+        cuts_desc = f"{len(horiz_cuts)}H/{len(vert_cuts)}V trim"
+        summary = f'{piece_count} pieces @ {piece_w:.2f}" × {piece_h:.2f}" ({cuts_desc})'
+
+    return SplitResult(
+        mode_used="manual" if piece_count > 1 else "none",
+        rows=rows,
+        cols=cols,
+        gutter_in=eff_gutter,
+        panels=panels,
+        horiz_cuts=sorted(horiz_cuts),
+        vert_cuts=sorted(vert_cuts),
+        piece_w=piece_w,
+        piece_h=piece_h,
+        trim_top_band=trim_top_band,
+        summary=summary,
+    )
+
+
+def _solve_box_splits(
+    sheet: SheetSpec,
+    label: LabelSpec,
+    split: SplitSpec,
+    usable_left: float,
+    usable_bottom: float,
+    usable_w: float,
+    usable_h: float,
+) -> SplitResult:
+    """Find optimal horizontal/vertical trimmer splits so every cut piece fits inside target box."""
+    lim_a = max(1.0, split.box_w - split.box_clearance)
+    lim_b = max(1.0, split.box_h - split.box_clearance)
+    gutter = max(0.0, split.gutter_in)
+
+    inset_x_left = usable_left
+    inset_x_right = sheet.sheet_w - (usable_left + usable_w)
+    inset_y_bottom = usable_bottom
+    usable_top = usable_bottom + usable_h
+
+    # Try both box orientations (W x H and H x W)
+    orientations = [(lim_a, lim_b)]
+    if abs(lim_a - lim_b) > 1e-4:
+        orientations.append((lim_b, lim_a))
+
+    best_score = None
+    best_result: Optional[SplitResult] = None
+
+    for max_pw, max_ph in orientations:
+        for cols in range(1, 5):
+            # Physical width per col without outer trim = sheet.sheet_w / cols
+            if sheet.sheet_w / cols <= max_pw + 1e-4:
+                eff_usable_w = usable_w
+                trim_right_x = None
+                extra_trim_w = 0
+            else:
+                # Cap total physical width to cols * max_pw (trim excess off right side)
+                capped_phys_w = min(sheet.sheet_w, cols * max_pw)
+                eff_usable_w = capped_phys_w - inset_x_left - max(0.12, inset_x_right)
+                if eff_usable_w <= 0.5:
+                    continue
+                trim_right_x = capped_phys_w
+                extra_trim_w = 1
+
+            for rows in range(1, 5):
+                # Option A: Don't trim top roller band if full sheet / rows fits in max_ph
+                # Option B: Trim top roller band at y = usable_top + 0.12" so active height fits in rows * max_ph
+                top_trim_line = min(sheet.sheet_h, usable_top + 0.12)
+                height_options = []
+                if sheet.sheet_h / rows <= max_ph + 1e-4:
+                    height_options.append((usable_h, None, 0))
+                if top_trim_line / rows <= max_ph + 1e-4:
+                    height_options.append((usable_h, top_trim_line, 1))
+                elif rows * max_ph > inset_y_bottom + 0.5:
+                    capped_phys_h = min(top_trim_line, rows * max_ph)
+                    eff_h = capped_phys_h - inset_y_bottom - 0.12
+                    if eff_h > 0.5:
+                        height_options.append((eff_h, capped_phys_h, 1))
+
+                for eff_usable_h, trim_top_y, extra_trim_h in height_options:
+                    sr = _build_grid_panels(
+                        usable_left=usable_left,
+                        usable_bottom=usable_bottom,
+                        usable_w=eff_usable_w,
+                        usable_h=eff_usable_h,
+                        rows=rows,
+                        cols=cols,
+                        gutter=gutter,
+                        sheet=sheet,
+                        trim_right_x=trim_right_x,
+                        trim_top_y=trim_top_y,
+                    )
+                    # Verify every physical cut piece fits inside (max_pw, max_ph)
+                    if sr.piece_w > max_pw + 0.02 or sr.piece_h > max_ph + 0.02:
+                        continue
+
+                    pw = sr.panels[0].x1 - sr.panels[0].x0
+                    ph = sr.panels[0].y1 - sr.panels[0].y0
+                    cands = _pack_panel_candidates(pw, ph, label)
+                    chosen_mode = _choose_pack_mode(cands, label.pack_mode)
+                    per_panel = len(cands[chosen_mode][1])
+                    if per_panel == 0:
+                        continue
+                    total_labels = per_panel * rows * cols
+                    total_cuts = len(sr.horiz_cuts) + len(sr.vert_cuts)
+                    extra_trims = extra_trim_w + extra_trim_h
+                    # Maximize total labels, then minimize cuts, then minimize extra edge trims
+                    score = (total_labels, -total_cuts, -extra_trims, -(rows * cols))
+                    if best_score is None or score > best_score:
+                        best_score = score
+                        sr.mode_used = "box"
+                        sr.summary = (
+                            f'Fits {split.box_w:g}"×{split.box_h:g}" box → '
+                            f'{rows * cols} pcs @ {sr.piece_w:.2f}"×{sr.piece_h:.2f}" '
+                            f'({len(sr.horiz_cuts)}H/{len(sr.vert_cuts)}V cuts)'
+                        )
+                        best_result = sr
+
+    if best_result is not None:
+        return best_result
+
+    # Fallback if target box is smaller than a single label
+    fb = _build_grid_panels(usable_left, usable_bottom, usable_w, usable_h, 1, 1, 0.0, sheet)
+    fb.mode_used = "box"
+    fb.summary = f'Label exceeds {split.box_w:g}"×{split.box_h:g}" target box'
+    return fb
+
+
+def compute_layout(
+    sheet: SheetSpec,
+    label: LabelSpec,
+    disabled_indices: Optional[List[int]] = None,
+    slot_art_map: Optional[Dict[int, str]] = None,
+    default_art_id: Optional[str] = None,
+    split: Optional[SplitSpec] = None,
+) -> LayoutResult:
+    """Compute optimal label placement (across 1 or more split panels) and exact L-mark box."""
+    split = split or SplitSpec()
+    mark_buf_in = sheet.mark_buffer_mm / MM_PER_IN
+    half_stroke_in = (sheet.mark_stroke_mm / 2.0) / MM_PER_IN
+
+    inset_x_left = sheet.margin_left + half_stroke_in + mark_buf_in + label.bleed
+    inset_x_right = sheet.margin_right + half_stroke_in + mark_buf_in + label.bleed
+    inset_y_bottom = sheet.margin_bottom + half_stroke_in + mark_buf_in + label.bleed
+    inset_y_top = sheet.top_band + half_stroke_in + mark_buf_in + label.bleed
+
+    usable_left = inset_x_left
+    usable_right = max(usable_left, sheet.sheet_w - inset_x_right)
+    usable_bottom = inset_y_bottom
+    usable_top = max(usable_bottom, sheet.sheet_h - inset_y_top)
+
+    usable_w = max(0.0, usable_right - usable_left)
+    usable_h = max(0.0, usable_top - usable_bottom)
+
+    if split.mode == "box":
+        split_res = _solve_box_splits(sheet, label, split, usable_left, usable_bottom, usable_w, usable_h)
+    elif split.mode == "manual" and (split.split_rows > 1 or split.split_cols > 1):
+        split_res = _build_grid_panels(
+            usable_left=usable_left,
+            usable_bottom=usable_bottom,
+            usable_w=usable_w,
+            usable_h=usable_h,
+            rows=split.split_rows,
+            cols=split.split_cols,
+            gutter=split.gutter_in,
+            sheet=sheet,
+        )
+    else:
+        split_res = _build_grid_panels(
+            usable_left=usable_left,
+            usable_bottom=usable_bottom,
+            usable_w=usable_w,
+            usable_h=usable_h,
+            rows=1,
+            cols=1,
+            gutter=0.0,
+            sheet=sheet,
+        )
+
+    # All panels share the same dimensions; evaluate candidates on panel 0 and multiply by panel count
+    p0 = split_res.panels[0]
+    pw = max(0.0, p0.x1 - p0.x0)
+    ph = max(0.0, p0.y1 - p0.y0)
+    panel_count = len(split_res.panels)
+
+    cands = _pack_panel_candidates(pw, ph, label)
+    mode_used = _choose_pack_mode(cands, label.pack_mode)
+
+    candidate_summary = [
+        {"mode": k, "label": name, "count": len(pts) * panel_count}
+        for k, (name, pts) in cands.items()
+    ]
+
+    local_pts = list(cands[mode_used][1])
+    local_pts.sort(key=lambda p: (round(p[1], 3), round(p[0], 3)))
+
+    disabled_set = set(disabled_indices or [])
+    art_map = slot_art_map or {}
+
+    slots: List[Slot] = []
+    idx = 0
+    for panel in split_res.panels:
+        for (lx, ly, cw, ch, rot) in local_pts:
+            slots.append(
+                Slot(
+                    index=idx,
+                    cx=panel.x0 + lx,
+                    cy=panel.y0 + ly,
+                    w=cw,
+                    h=ch,
+                    rotated=rot,
+                    enabled=(idx not in disabled_set),
+                    art_id=art_map.get(idx, default_art_id),
+                    panel_row=panel.row,
+                    panel_col=panel.col,
+                )
+            )
+            idx += 1
+
+    active_slots = [s for s in slots if s.enabled] or slots
+    if active_slots:
+        min_x = min(s.cx - s.w / 2.0 - label.bleed for s in active_slots)
+        max_x = max(s.cx + s.w / 2.0 + label.bleed for s in active_slots)
+        min_y = min(s.cy - s.h / 2.0 - label.bleed for s in active_slots)
+        max_y = max(s.cy + s.h / 2.0 + label.bleed for s in active_slots)
+
+        mark_left = max(sheet.margin_left + half_stroke_in, min_x - mark_buf_in)
+        mark_right = min(sheet.sheet_w - sheet.margin_right - half_stroke_in, max_x + mark_buf_in)
+        mark_bottom = max(sheet.margin_bottom + half_stroke_in, min_y - mark_buf_in)
+        mark_top = min(sheet.sheet_h - sheet.top_band - half_stroke_in, max_y + mark_buf_in)
+    else:
+        mark_left = sheet.margin_left + half_stroke_in
+        mark_right = sheet.sheet_w - sheet.margin_right - half_stroke_in
+        mark_bottom = sheet.margin_bottom + half_stroke_in
+        mark_top = sheet.sheet_h - sheet.top_band - half_stroke_in
+
+    return LayoutResult(
+        mode_used=mode_used,
+        candidates=candidate_summary,
+        slots=slots,
+        mark_left=mark_left,
+        mark_bottom=mark_bottom,
+        mark_right=mark_right,
+        mark_top=mark_top,
+        usable_left=usable_left,
+        usable_bottom=usable_bottom,
+        usable_right=usable_right,
+        usable_top=usable_top,
+        split=split_res,
+    )
+
+
+def _sample_shape_points(
+    shape: ShapeType,
+    cx: float,
+    cy: float,
+    w: float,
+    h: float,
+    corner_radius: float = 0.0,
+    segments: int = 96,
+) -> List[Tuple[float, float]]:
+    """Return closed polyline points (in inches, sheet bottom-left origin) for a cut contour."""
+    pts: List[Tuple[float, float]] = []
+    rx = w / 2.0
+    ry = h / 2.0
+
+    if shape in ("circle", "oval"):
+        for i in range(segments):
+            theta = (2.0 * math.pi * i) / segments
+            pts.append((cx + rx * math.cos(theta), cy + ry * math.sin(theta)))
+        pts.append(pts[0])
+        return pts
+
+    if shape == "rect" or corner_radius <= 1e-4:
+        x0, x1 = cx - rx, cx + rx
+        y0, y1 = cy - ry, cy + ry
+        return [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+
+    r = min(corner_radius, rx - 1e-4, ry - 1e-4)
+    x0, x1 = cx - rx, cx + rx
+    y0, y1 = cy - ry, cy + ry
+    arc_steps = max(8, segments // 8)
+    corners = [
+        (x1 - r, y0 + r, -math.pi / 2.0, 0.0),
+        (x1 - r, y1 - r, 0.0, math.pi / 2.0),
+        (x0 + r, y1 - r, math.pi / 2.0, math.pi),
+        (x0 + r, y0 + r, math.pi, 1.5 * math.pi),
+    ]
+    for acx, acy, a0, a1 in corners:
+        for i in range(arc_steps + 1):
+            a = a0 + (a1 - a0) * (i / arc_steps)
+            pts.append((acx + r * math.cos(a), acy + r * math.sin(a)))
+    pts.append(pts[0])
+    return pts
+
+
+def _apply_overcut(pts: List[Tuple[float, float]], overcut_in: float) -> List[Tuple[float, float]]:
+    """Extend a closed polyline past its starting point by overcut_in for clean weed/release."""
+    if overcut_in <= 1e-5 or len(pts) < 3:
+        return pts
+    out = list(pts)
+    remaining = overcut_in
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        seg_len = math.hypot(x1 - x0, y1 - y0)
+        if seg_len < 1e-6:
+            continue
+        if seg_len >= remaining:
+            t = remaining / seg_len
+            out.append((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t))
+            break
+        out.append((x1, y1))
+        remaining -= seg_len
+    return out
+
+
+def generate_plt(
+    layout: LayoutResult,
+    label: LabelSpec,
+    cal: CalibrationSpec,
+) -> str:
+    """Generate Siser Romeo / Skycut HPGL .plt payload matching Leonardo's exact format."""
+    tb_h = int(round(layout.mark_h * HPGL_PER_IN * cal.scale_y))
+    tb_w = int(round(layout.mark_w * HPGL_PER_IN * cal.scale_x))
+
+    off_x_hpgl = (cal.offset_x_mm / MM_PER_IN) * HPGL_PER_IN
+    off_y_hpgl = (cal.offset_y_mm / MM_PER_IN) * HPGL_PER_IN
+    overcut_in = max(0.0, cal.overcut_mm / MM_PER_IN)
+
+    def to_hpgl(x_in: float, y_in: float) -> Tuple[int, int]:
+        x_plt = int(round((y_in - layout.mark_bottom) * HPGL_PER_IN * cal.scale_y + off_y_hpgl))
+        y_plt = int(round((x_in - layout.mark_left) * HPGL_PER_IN * cal.scale_x + off_x_hpgl))
+        return (x_plt, y_plt)
+
+    line1 = f"IN;PA;BD:103,0;IN;US10;TB26,{tb_h},{tb_w};CT1;IN;PU;U "
+    cmds: List[str] = ["TID:2;U20,0", "D21,1", "D20,0", "D-9,0"]
+
+    active_slots = [s for s in layout.slots if s.enabled]
+    for slot in active_slots:
+        poly = _sample_shape_points(
+            label.shape, slot.cx, slot.cy, slot.w, slot.h, label.corner_radius
+        )
+        poly = _apply_overcut(poly, overcut_in)
+        if not poly:
+            continue
+        px0, py0 = to_hpgl(*poly[0])
+        cmds.append(f"U{px0},{py0}")
+        last = (px0, py0)
+        for pt in poly[1:]:
+            px, py = to_hpgl(*pt)
+            if (px, py) != last:
+                cmds.append(f"D{px},{py}")
+                last = (px, py)
+
+    line2 = " ".join(cmds) + " "
+    line3 = "TID:0;U0,0 U !PG;!PG;    "
+    return "\r\n".join([line1, line2, line3])
+
+
+def _draw_l_marks(c: pdf_canvas.Canvas, sheet: SheetSpec, layout: LayoutResult) -> None:
+    """Draw razor-sharp 7mm x 1mm solid black L-shaped registration marks at exact corners."""
+    arm = (sheet.mark_length_mm / MM_PER_IN) * PT_PER_IN
+    thick = (sheet.mark_stroke_mm / MM_PER_IN) * PT_PER_IN
+    half = thick / 2.0
+
+    x0 = layout.mark_left * PT_PER_IN
+    x1 = layout.mark_right * PT_PER_IN
+    y0 = layout.mark_bottom * PT_PER_IN
+    y1 = layout.mark_top * PT_PER_IN
+
+    c.saveState()
+    c.setFillColorRGB(0, 0, 0)
+    c.setStrokeColorRGB(0, 0, 0)
+
+    c.rect(x0 - half, y0 - half, arm + half, thick, stroke=0, fill=1)
+    c.rect(x0 - half, y0 - half, thick, arm + half, stroke=0, fill=1)
+
+    c.rect(x1 - arm, y0 - half, arm + half, thick, stroke=0, fill=1)
+    c.rect(x1 - half, y0 - half, thick, arm + half, stroke=0, fill=1)
+
+    c.rect(x1 - arm, y1 - half, arm + half, thick, stroke=0, fill=1)
+    c.rect(x1 - half, y1 - arm, thick, arm + half, stroke=0, fill=1)
+
+    c.rect(x0 - half, y1 - half, arm + half, thick, stroke=0, fill=1)
+    c.rect(x0 - half, y1 - arm, thick, arm + half, stroke=0, fill=1)
+
+    if sheet.show_corner_arrow:
+        tri_w = (2.4 / MM_PER_IN) * PT_PER_IN
+        tri_h = (2.0 / MM_PER_IN) * PT_PER_IN
+        tx = x0 + (3.5 / MM_PER_IN) * PT_PER_IN
+        ty = y0 - half - (1.8 / MM_PER_IN) * PT_PER_IN - tri_h
+        if ty > 2.0:
+            p = c.beginPath()
+            p.moveTo(tx, ty + tri_h)
+            p.lineTo(tx - tri_w / 2.0, ty)
+            p.lineTo(tx + tri_w / 2.0, ty)
+            p.close()
+            c.drawPath(p, stroke=0, fill=1)
+
+    c.restoreState()
+
+
+def _draw_trim_ticks(c: pdf_canvas.Canvas, sheet: SheetSpec, layout: LayoutResult) -> None:
+    """Draw faint gray edge trim ticks along horizontal/vertical split gutters (safe from L-marks)."""
+    sr = layout.split
+    if not sr.horiz_cuts and not sr.vert_cuts:
+        return
+
+    tick_len = (4.5 / MM_PER_IN) * PT_PER_IN
+    edge_inset = max(0.14, min(sheet.margin_left, sheet.margin_right, sheet.margin_bottom)) * PT_PER_IN
+    page_w = sheet.sheet_w * PT_PER_IN
+    page_h = sheet.sheet_h * PT_PER_IN
+    safe_radius = (11.0 / MM_PER_IN) * PT_PER_IN
+
+    corners = [
+        (layout.mark_left * PT_PER_IN, layout.mark_bottom * PT_PER_IN),
+        (layout.mark_right * PT_PER_IN, layout.mark_bottom * PT_PER_IN),
+        (layout.mark_right * PT_PER_IN, layout.mark_top * PT_PER_IN),
+        (layout.mark_left * PT_PER_IN, layout.mark_top * PT_PER_IN),
+    ]
+
+    def far_from_marks(px: float, py: float) -> bool:
+        return all(math.hypot(px - cx, py - cy) > safe_radius for cx, cy in corners)
+
+    c.saveState()
+    c.setStrokeColorRGB(0.45, 0.45, 0.45)
+    c.setLineWidth(0.55)
+
+    for y_in in sr.horiz_cuts:
+        y = y_in * PT_PER_IN
+        # Left edge tick
+        if far_from_marks(edge_inset + tick_len / 2.0, y):
+            c.line(edge_inset, y, edge_inset + tick_len, y)
+        # Right edge tick
+        if far_from_marks(page_w - edge_inset - tick_len / 2.0, y):
+            c.line(page_w - edge_inset - tick_len, y, page_w - edge_inset, y)
+
+    for x_in in sr.vert_cuts:
+        x = x_in * PT_PER_IN
+        # Bottom edge tick
+        if far_from_marks(x, edge_inset + tick_len / 2.0):
+            c.line(x, edge_inset, x, edge_inset + tick_len)
+        # Top tick (just below the top roller band edge or near mark_top)
+        top_y = min(page_h - edge_inset, (sheet.sheet_h - sheet.top_band + 0.15) * PT_PER_IN)
+        if far_from_marks(x, top_y - tick_len / 2.0):
+            c.line(x, top_y - tick_len, x, top_y)
+
+    # Small faint crosshair at internal intersections (e.g. 2x2 quarters)
+    cross = (2.5 / MM_PER_IN) * PT_PER_IN
+    for y_in in sr.horiz_cuts:
+        for x_in in sr.vert_cuts:
+            x, y = x_in * PT_PER_IN, y_in * PT_PER_IN
+            if far_from_marks(x, y):
+                c.line(x - cross, y, x + cross, y)
+                c.line(x, y - cross, x, y + cross)
+
+    c.restoreState()
+
+
+def _clip_shape_path(
+    c: pdf_canvas.Canvas,
+    shape: ShapeType,
+    cx_pt: float,
+    cy_pt: float,
+    w_pt: float,
+    h_pt: float,
+    radius_pt: float,
+):
+    p = c.beginPath()
+    if shape == "circle":
+        p.circle(cx_pt, cy_pt, w_pt / 2.0)
+    elif shape == "oval":
+        p.ellipse(cx_pt - w_pt / 2.0, cy_pt - h_pt / 2.0, w_pt, h_pt)
+    elif shape == "rounded_rect" and radius_pt > 0.1:
+        r = min(radius_pt, w_pt / 2.0, h_pt / 2.0)
+        p.roundRect(cx_pt - w_pt / 2.0, cy_pt - h_pt / 2.0, w_pt, h_pt, r)
+    else:
+        p.rect(cx_pt - w_pt / 2.0, cy_pt - h_pt / 2.0, w_pt, h_pt)
+    return p
+
+
+def generate_print_pdf(
+    sheet: SheetSpec,
+    label: LabelSpec,
+    layout: LayoutResult,
+    artworks: Dict[str, Dict[str, object]],
+    show_cut_lines: bool = False,
+    draw_trim_ticks: bool = True,
+) -> bytes:
+    """Generate a true-scale vector Print PDF with embedded full-res artwork + 7mm x 1mm L-marks."""
+    buf = io.BytesIO()
+    page_w = sheet.sheet_w * PT_PER_IN
+    page_h = sheet.sheet_h * PT_PER_IN
+    c = pdf_canvas.Canvas(buf, pagesize=(page_w, page_h))
+    c.setTitle("PXL Print & Cut Sheet")
+
+    readers: Dict[str, Tuple[ImageReader, int, int, Dict[str, object]]] = {}
+    for art_id, art in artworks.items():
+        img_bytes: bytes = art["bytes"]  # type: ignore[assignment]
+        pil = Image.open(io.BytesIO(img_bytes))
+        pil = ImageOps.exif_transpose(pil)
+        rot_deg = int(art.get("rotation", 0)) % 360
+        if rot_deg:
+            pil = pil.rotate(-rot_deg, expand=True)
+        if pil.mode in ("RGBA", "LA") or (pil.mode == "P" and "transparency" in pil.info):
+            bg = Image.new("RGB", pil.size, (255, 255, 255))
+            rgba = pil.convert("RGBA")
+            bg.paste(rgba, mask=rgba.split()[3])
+            pil = bg
+        elif pil.mode != "RGB":
+            pil = pil.convert("RGB")
+        iw, ih = pil.size
+        readers[art_id] = (ImageReader(pil), iw, ih, art)
+
+    bleed_pt = label.bleed * PT_PER_IN
+    for slot in layout.slots:
+        if not slot.enabled:
+            continue
+        cx_pt = slot.cx * PT_PER_IN
+        cy_pt = slot.cy * PT_PER_IN
+        w_pt = slot.w * PT_PER_IN
+        h_pt = slot.h * PT_PER_IN
+        bw_pt = w_pt + 2.0 * bleed_pt
+        bh_pt = h_pt + 2.0 * bleed_pt
+        br_pt = (label.corner_radius * PT_PER_IN + bleed_pt) if label.shape == "rounded_rect" else 0.0
+
+        art_entry = readers.get(slot.art_id or "")
+        if art_entry is not None:
+            reader, iw, ih, art_meta = art_entry
+            fit_mode = str(art_meta.get("fit", "cover"))
+            zoom = float(art_meta.get("zoom", 1.0))
+            pan_x = float(art_meta.get("pan_x", 0.0))
+            pan_y = float(art_meta.get("pan_y", 0.0))
+
+            c.saveState()
+            clip_p = _clip_shape_path(c, label.shape, cx_pt, cy_pt, bw_pt, bh_pt, br_pt)
+            c.clipPath(clip_p, stroke=0, fill=0)
+
+            if slot.rotated:
+                c.translate(cx_pt, cy_pt)
+                c.rotate(90)
+                target_w, target_h = bh_pt, bw_pt
+                draw_cx, draw_cy = 0.0, 0.0
+            else:
+                target_w, target_h = bw_pt, bh_pt
+                draw_cx, draw_cy = cx_pt, cy_pt
+
+            scale_w = target_w / iw
+            scale_h = target_h / ih
+            base_scale = max(scale_w, scale_h) if fit_mode == "cover" else min(scale_w, scale_h)
+            s = base_scale * zoom
+            dw = iw * s
+            dh = ih * s
+            # pan_x (+ right), pan_y (+ down in browser -> - up in PDF coordinates)
+            off_x = pan_x * target_w
+            off_y = -pan_y * target_h
+            c.drawImage(
+                reader,
+                draw_cx - dw / 2.0 + off_x,
+                draw_cy - dh / 2.0 + off_y,
+                width=dw,
+                height=dh,
+            )
+            c.restoreState()
+
+        if show_cut_lines:
+            c.saveState()
+            c.setStrokeColorRGB(0.0, 0.75, 1.0)
+            c.setLineWidth(0.5)
+            cut_p = _clip_shape_path(
+                c, label.shape, cx_pt, cy_pt, w_pt, h_pt, label.corner_radius * PT_PER_IN
+            )
+            c.drawPath(cut_p, stroke=1, fill=0)
+            c.restoreState()
+
+    if draw_trim_ticks:
+        _draw_trim_ticks(c, sheet, layout)
+
+    _draw_l_marks(c, sheet, layout)
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+def generate_calibration_pair(
+    sheet: SheetSpec,
+    cal: CalibrationSpec,
+) -> Tuple[bytes, str]:
+    """Generate a lightweight plain-paper calibration test sheet (PDF + PLT)."""
+    test_label = LabelSpec(
+        shape="circle",
+        width=3.0,
+        height=3.0,
+        bleed=0.0,
+        gap=0.5,
+        pack_mode="grid",
+    )
+    half_stroke_in = (sheet.mark_stroke_mm / 2.0) / MM_PER_IN
+    mark_left = sheet.margin_left + half_stroke_in + 0.15
+    mark_right = sheet.sheet_w - sheet.margin_right - half_stroke_in - 0.15
+    mark_bottom = sheet.margin_bottom + half_stroke_in + 0.15
+    mark_top = sheet.sheet_h - sheet.top_band - half_stroke_in - 0.15
+
+    cx = (mark_left + mark_right) / 2.0
+    cy = (mark_bottom + mark_top) / 2.0
+
+    slots = [
+        Slot(index=0, cx=cx, cy=cy, w=3.0, h=3.0, rotated=False, enabled=True),
+        Slot(index=1, cx=mark_left + 1.25, cy=mark_bottom + 1.25, w=1.5, h=1.5, rotated=False, enabled=True),
+        Slot(index=2, cx=mark_right - 1.25, cy=mark_top - 1.25, w=1.5, h=1.5, rotated=False, enabled=True),
+    ]
+    split_res = _build_grid_panels(mark_left, mark_bottom, mark_right - mark_left, mark_top - mark_bottom, 1, 1, 0.0, sheet)
+    layout = LayoutResult(
+        mode_used="calibration",
+        candidates=[],
+        slots=slots,
+        mark_left=mark_left,
+        mark_bottom=mark_bottom,
+        mark_right=mark_right,
+        mark_top=mark_top,
+        usable_left=mark_left,
+        usable_bottom=mark_bottom,
+        usable_right=mark_right,
+        usable_top=mark_top,
+        split=split_res,
+    )
+
+    buf = io.BytesIO()
+    page_w = sheet.sheet_w * PT_PER_IN
+    page_h = sheet.sheet_h * PT_PER_IN
+    c = pdf_canvas.Canvas(buf, pagesize=(page_w, page_h))
+    c.setTitle("Romeo Calibration Test Sheet")
+
+    c.setFillColorRGB(0.45, 0.45, 0.45)
+    c.setFont("Helvetica", 9)
+    c.drawCentredString(
+        page_w / 2.0,
+        (mark_top + 0.25) * PT_PER_IN,
+        f'ROMEO CALIBRATION TEST  |  Sheet: {sheet.sheet_w:.2f}" x {sheet.sheet_h:.2f}"  |  '
+        f'Marks: {layout.mark_w:.3f}" W x {layout.mark_h:.3f}" H  |  Top Band: {sheet.top_band:.2f}"',
+    )
+
+    for s in slots:
+        sx, sy, sr = s.cx * PT_PER_IN, s.cy * PT_PER_IN, (s.w / 2.0) * PT_PER_IN
+        c.setStrokeColorRGB(0.0, 0.45, 0.9)
+        c.setLineWidth(0.75)
+        c.circle(sx, sy, sr, stroke=1, fill=0)
+        mm_pt = (1.0 / MM_PER_IN) * PT_PER_IN
+        c.setStrokeColorRGB(0.75, 0.75, 0.75)
+        c.setLineWidth(0.35)
+        c.circle(sx, sy, sr + mm_pt, stroke=1, fill=0)
+        c.circle(sx, sy, sr - mm_pt, stroke=1, fill=0)
+        c.line(sx - 10, sy, sx + 10, sy)
+        c.line(sx, sy - 10, sx, sy + 10)
+
+    _draw_l_marks(c, sheet, layout)
+    c.showPage()
+    c.save()
+
+    plt_text = generate_plt(layout, test_label, cal)
+    return buf.getvalue(), plt_text

@@ -1,0 +1,1959 @@
+/* Romeo Print & Cut Studio — Client Controller, Themes, Direct ET-8550 Print & Library */
+
+const state = {
+  artworks: [],
+  activeArtId: null,
+  artTransforms: {}, // { [artId]: { fit, zoom, rotation, pan_x, pan_y } }
+  disabledIndices: new Set(),
+  slotArtMap: {},
+  shape: "circle",
+  packMode: "auto",
+  splitMode: "none",
+  machineModel: "romeo", // "romeo" (24") | "juliet" (12")
+  layout: null,
+  hoverSlot: -1,
+  pendingCutAction: null,
+  pendingPrintProject: null,
+  // Library state
+  currentProject: null,
+  libFolder: "__all__",
+  libTag: null,
+  libSearch: "",
+  libFoldersList: [],
+};
+
+const $ = (id) => document.getElementById(id);
+
+let toastTimer = null;
+function showToast(msg, duration = 3600) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), duration);
+}
+
+// --- Theme Management (Modern Web Guidance compliant) ---
+const systemDarkMql = window.matchMedia("(prefers-color-scheme: dark)");
+
+function getStoredScheme() {
+  try {
+    const v = localStorage.getItem("color-scheme");
+    return v === "light" || v === "dark" ? v : "system";
+  } catch {
+    return "system";
+  }
+}
+
+function getStoredPalette() {
+  try {
+    return localStorage.getItem("romeo-palette") || "cobalt";
+  } catch {
+    return "cobalt";
+  }
+}
+
+function applyTheme(scheme, palette) {
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (scheme === "light" || scheme === "dark") {
+    meta.content = scheme;
+    try { localStorage.setItem("color-scheme", scheme); } catch {}
+  } else {
+    meta.content = "light dark";
+    try { localStorage.removeItem("color-scheme"); } catch {}
+  }
+  const pal = palette || "cobalt";
+  if (pal === "cobalt") {
+    delete document.documentElement.dataset.palette;
+    try { localStorage.removeItem("romeo-palette"); } catch {}
+  } else {
+    document.documentElement.dataset.palette = pal;
+    try { localStorage.setItem("romeo-palette", pal); } catch {}
+  }
+  syncThemePickerUI();
+}
+
+function syncThemePickerUI() {
+  const scheme = getStoredScheme();
+  const palette = getStoredPalette();
+  const sysLabel = systemDarkMql.matches ? "dark" : "light";
+  $("btnSchemeSystem").textContent = `System (${sysLabel})`;
+
+  document.querySelectorAll("#schemePicker .pill").forEach((b) => {
+    b.classList.toggle("active", b.dataset.scheme === scheme);
+  });
+  document.querySelectorAll("#palettePicker .palette-card").forEach((b) => {
+    b.classList.toggle("active", b.dataset.palette === palette);
+  });
+}
+
+systemDarkMql.addEventListener("change", () => syncThemePickerUI());
+window.addEventListener("storage", (e) => {
+  if (e.key === "color-scheme" || e.key === "romeo-palette") {
+    applyTheme(getStoredScheme(), getStoredPalette());
+  }
+});
+
+function getPayload() {
+  const sheetW = parseFloat($("sheetW").value) || 13;
+  const sheetH = parseFloat($("sheetH").value) || 19;
+  const labelW = parseFloat($("labelW").value) || 3.1;
+  const labelH = state.shape === "circle" ? labelW : (parseFloat($("labelH").value) || 2.0);
+  const gutterVal =
+    state.splitMode === "box"
+      ? (parseFloat($("gutterInBox").value) || 0)
+      : (parseFloat($("gutterIn").value) || 0);
+
+  return {
+    job_name: $("jobName").value.trim() || "labels",
+    sheet_w: sheetW,
+    sheet_h: sheetH,
+    top_band: parseFloat($("topBand").value) || 0,
+    margin_left: parseFloat($("marginLeft").value) || 0.15,
+    margin_right: parseFloat($("marginRight").value) || 0.15,
+    margin_bottom: parseFloat($("marginBottom").value) || 0.15,
+    mark_buffer_mm: parseFloat($("markBufferMm").value) ?? 0.5,
+    mark_length_mm: parseFloat($("markLengthMm").value) || 7.0,
+    mark_stroke_mm: parseFloat($("markStrokeMm").value) || 1.0,
+    show_corner_arrow: true,
+    split_mode: state.splitMode,
+    split_rows: parseInt($("splitRows").value, 10) || 1,
+    split_cols: parseInt($("splitCols").value, 10) || 1,
+    gutter_in: gutterVal,
+    box_w: parseFloat($("boxW").value) || 14.0,
+    box_h: parseFloat($("boxH").value) || 10.0,
+    box_clearance: parseFloat($("boxClearance").value) || 0.25,
+    trim_ticks: $("trimTicks").checked,
+    shape: state.shape,
+    width: labelW,
+    height: labelH,
+    corner_radius: parseFloat($("cornerRadius").value) || 0.25,
+    bleed: parseFloat($("bleed").value) || 0,
+    gap: parseFloat($("gap").value) || 0,
+    pack_mode: state.packMode,
+    disabled_indices: Array.from(state.disabledIndices),
+    slot_art_map: state.slotArtMap,
+    default_art_id: state.activeArtId,
+    art_transforms: state.artTransforms,
+    show_cut_lines: $("showCutLinesPdf").checked,
+    scale_x: (parseFloat($("scaleX").value) || 100) / 100.0,
+    scale_y: (parseFloat($("scaleY").value) || 100) / 100.0,
+    offset_x_mm: parseFloat($("offsetXMm").value) || 0,
+    offset_y_mm: parseFloat($("offsetYMm").value) || 0,
+    overcut_mm: parseFloat($("overcutMm").value) || 0.5,
+    romeo_ip: $("romeoIp").value.trim(),
+    romeo_port: parseInt($("romeoPort").value, 10) || 8080,
+    printer_ip: $("printerIp").value.trim(),
+    printer_port: parseInt($("printerPort").value, 10) || 631,
+    printer_media_source: $("printMediaSource").value,
+    printer_media_type: $("printMediaType").value,
+    printer_quality: parseInt($("printQuality").value, 10) || 4,
+    printer_copies: parseInt($("printCopies").value, 10) || 1,
+  };
+}
+
+let layoutDebounce = null;
+function scheduleLayout(resetOverrides = false) {
+  if (resetOverrides) {
+    state.disabledIndices.clear();
+    state.slotArtMap = {};
+  }
+  clearTimeout(layoutDebounce);
+  layoutDebounce = setTimeout(fetchLayout, 60);
+}
+
+async function fetchLayout() {
+  const payload = getPayload();
+  try {
+    const res = await fetch("/api/layout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) return;
+    state.layout = await res.json();
+    updatePackPills();
+    updateMeta();
+    drawSheet();
+  } catch (err) {
+    console.error("Layout error:", err);
+  }
+}
+
+function updatePackPills() {
+  const wrap = $("packModes");
+  if (!state.layout) return;
+  const bestCount = Math.max(0, ...state.layout.candidates.map((c) => c.count));
+  const buttons = [
+    { mode: "auto", label: `Auto (${bestCount})` },
+    ...state.layout.candidates.map((c) => ({
+      mode: c.mode,
+      label: `${c.label} (${c.count})`,
+    })),
+  ];
+  wrap.innerHTML = "";
+  for (const b of buttons) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pill" + (state.packMode === b.mode ? " active" : "");
+    btn.textContent = b.label;
+    btn.addEventListener("click", () => {
+      state.packMode = b.mode;
+      scheduleLayout(true);
+    });
+    wrap.appendChild(btn);
+  }
+}
+
+function updateMeta() {
+  if (!state.layout) return;
+  const { active_count, total_count, marks, mode_used, split } = state.layout;
+  const payload = getPayload();
+  $("yieldBadge").textContent = `${active_count} label${active_count === 1 ? "" : "s"}`;
+  const skipped = total_count - active_count;
+  const skipNote = skipped > 0 ? ` (${skipped} skipped)` : "";
+  const splitStr =
+    split && (split.rows > 1 || split.cols > 1 || split.horiz_cuts.length || split.vert_cuts.length)
+      ? ` · ${split.summary}`
+      : "";
+  const projPrefix = state.currentProject ? `[${state.currentProject.name}] ` : "";
+
+  $("canvasMeta").textContent =
+    `${projPrefix}${payload.sheet_w}"×${payload.sheet_h}" · ${active_count} active${skipNote} · ` +
+    `${mode_used} · Reg ${marks.width_in.toFixed(3)}"×${marks.height_in.toFixed(3)}"${splitStr}`;
+
+  if (split) {
+    $("splitBadge").textContent =
+      split.rows * split.cols > 1 || split.horiz_cuts.length || split.vert_cuts.length
+        ? `${split.rows * split.cols} pcs (${split.piece_w.toFixed(1)}"×${split.piece_h.toFixed(1)}")`
+        : "Full sheet";
+    $("splitSummary").textContent = split.summary;
+  }
+
+  const warn = $("marginWarn");
+  const distL = marks.left;
+  const distR = payload.sheet_w - marks.right;
+  const distB = marks.bottom;
+  const minEdge = Math.min(distL, distR, distB);
+  const warns = [];
+  if (state.machineModel === "juliet" && payload.sheet_w > 12.1) {
+    warns.push(
+      `Sheet width (${payload.sheet_w}") exceeds Siser Juliet's 12" max cut width — switch to Siser Romeo (24") or a ≤12" wide sheet.`
+    );
+  }
+  if (minEdge < 0.14) {
+    warns.push(
+      `L-marks are ${minEdge.toFixed(2)}" from the paper edge — standard (non-borderless) printing clips below 0.12"–0.15". Increase L/R/B margins to ≥0.15".`
+    );
+  }
+  if (warns.length) {
+    warn.textContent = warns.join(" ");
+    warn.classList.remove("hidden");
+  } else {
+    warn.classList.add("hidden");
+  }
+}
+
+function syncSplitUI() {
+  document.querySelectorAll("#splitModeTabs .pill").forEach((b) => {
+    b.classList.toggle("active", b.dataset.splitMode === state.splitMode);
+  });
+  $("splitManualBox").classList.toggle("hidden", state.splitMode !== "manual");
+  $("splitBoxTarget").classList.toggle("hidden", state.splitMode !== "box");
+  $("splitCommonOpts").classList.toggle("hidden", state.splitMode === "none");
+}
+
+let canvasTransform = { ox: 0, oy: 0, pxPerIn: 1, sheetW: 13, sheetH: 19 };
+
+function drawRoundedRectPath(ctx, x, y, w, h, r) {
+  const rr = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
+function traceShape(ctx, shape, cx, cy, w, h, radius) {
+  if (shape === "circle") {
+    ctx.beginPath();
+    ctx.arc(cx, cy, w / 2, 0, Math.PI * 2);
+    ctx.closePath();
+  } else if (shape === "oval") {
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, w / 2, h / 2, 0, 0, Math.PI * 2);
+    ctx.closePath();
+  } else if (shape === "rounded_rect" && radius > 0.5) {
+    drawRoundedRectPath(ctx, cx - w / 2, cy - h / 2, w, h, radius);
+  } else {
+    ctx.beginPath();
+    ctx.rect(cx - w / 2, cy - h / 2, w, h);
+    ctx.closePath();
+  }
+}
+
+function drawSheet() {
+  const wrap = $("canvasWrap");
+  const canvas = $("sheetCanvas");
+  const layout = state.layout;
+  if (!layout) return;
+
+  const payload = getPayload();
+  const rect = wrap.getBoundingClientRect();
+  const availW = Math.max(240, rect.width - 30);
+  const availH = Math.max(240, rect.height - 30);
+
+  const rulerPad = 24;
+  const pxPerIn = Math.min(
+    (availW - rulerPad) / payload.sheet_w,
+    (availH - rulerPad) / payload.sheet_h
+  );
+
+  const cssW = Math.round(payload.sheet_w * pxPerIn + rulerPad);
+  const cssH = Math.round(payload.sheet_h * pxPerIn + rulerPad);
+  const dpr = window.devicePixelRatio || 1;
+
+  canvas.style.width = `${cssW}px`;
+  canvas.style.height = `${cssH}px`;
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const ox = rulerPad;
+  const oy = rulerPad;
+  canvasTransform = { ox, oy, pxPerIn, sheetW: payload.sheet_w, sheetH: payload.sheet_h };
+
+  const toX = (xIn) => ox + xIn * pxPerIn;
+  const toY = (yIn) => oy + (payload.sheet_h - yIn) * pxPerIn;
+
+  ctx.fillStyle = "#1c212b";
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  const sheetPxW = payload.sheet_w * pxPerIn;
+  const sheetPxH = payload.sheet_h * pxPerIn;
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(ox, oy, sheetPxW, sheetPxH);
+
+  ctx.fillStyle = "#9aa4b8";
+  ctx.strokeStyle = "#485164";
+  ctx.font = "10px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (let i = 0; i <= Math.floor(payload.sheet_w); i++) {
+    const x = ox + i * pxPerIn;
+    ctx.beginPath();
+    ctx.moveTo(x, oy - 6);
+    ctx.lineTo(x, oy);
+    ctx.stroke();
+    if (i > 0 && pxPerIn >= 18) ctx.fillText(`${i}"`, x, oy - 14);
+  }
+  ctx.textAlign = "right";
+  for (let i = 0; i <= Math.floor(payload.sheet_h); i++) {
+    const y = toY(i);
+    ctx.beginPath();
+    ctx.moveTo(ox - 6, y);
+    ctx.lineTo(ox, y);
+    ctx.stroke();
+    if (i > 0 && pxPerIn >= 18) ctx.fillText(`${i}"`, ox - 8, y);
+  }
+
+  ctx.strokeStyle = "rgba(0,0,0,0.06)";
+  ctx.lineWidth = 1;
+  for (let i = 1; i < payload.sheet_w; i++) {
+    ctx.beginPath();
+    ctx.moveTo(toX(i), oy);
+    ctx.lineTo(toX(i), oy + sheetPxH);
+    ctx.stroke();
+  }
+  for (let i = 1; i < payload.sheet_h; i++) {
+    ctx.beginPath();
+    ctx.moveTo(ox, toY(i));
+    ctx.lineTo(ox + sheetPxW, toY(i));
+    ctx.stroke();
+  }
+
+  // Top Matless Roller Band (Amber)
+  if (payload.top_band > 0.01) {
+    const bandH = payload.top_band * pxPerIn;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(ox, oy, sheetPxW, bandH);
+    ctx.clip();
+    ctx.fillStyle = "rgba(245, 158, 11, 0.14)";
+    ctx.fillRect(ox, oy, sheetPxW, bandH);
+    ctx.strokeStyle = "rgba(217, 119, 6, 0.28)";
+    ctx.lineWidth = 1;
+    for (let x = ox - bandH; x < ox + sheetPxW + bandH; x += 12) {
+      ctx.beginPath();
+      ctx.moveTo(x, oy);
+      ctx.lineTo(x + bandH, oy + bandH);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    ctx.strokeStyle = "#d97706";
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(ox, oy + bandH);
+    ctx.lineTo(ox + sheetPxW, oy + bandH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (bandH >= 15) {
+      ctx.fillStyle = "#92400e";
+      ctx.font = "bold 10.5px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(
+        `MATLESS ROLLER ZONE (${payload.top_band.toFixed(2)}" — NO PRINT / CUT)`,
+        ox + sheetPxW / 2,
+        oy + bandH / 2
+      );
+    }
+  }
+
+  // Split Gutters & Trim Lines (Rose)
+  const sr = layout.split;
+  if (sr && (sr.horiz_cuts.length || sr.vert_cuts.length)) {
+    const gPx = (sr.gutter_in || 0) * pxPerIn;
+    ctx.save();
+    for (const yIn of sr.horiz_cuts) {
+      const y = toY(yIn);
+      if (gPx > 1) {
+        ctx.fillStyle = "rgba(236, 72, 153, 0.12)";
+        ctx.fillRect(ox, y - gPx / 2, sheetPxW, gPx);
+      }
+      ctx.strokeStyle = "#db2777";
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(ox, y);
+      ctx.lineTo(ox + sheetPxW, y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      if (payload.trim_ticks) {
+        ctx.strokeStyle = "#4b5563";
+        ctx.lineWidth = 1.5;
+        const inset = Math.max(0.14, payload.margin_left) * pxPerIn;
+        const tick = (4.5 / 25.4) * pxPerIn;
+        ctx.beginPath();
+        ctx.moveTo(ox + inset, y);
+        ctx.lineTo(ox + inset + tick, y);
+        ctx.moveTo(ox + sheetPxW - inset - tick, y);
+        ctx.lineTo(ox + sheetPxW - inset, y);
+        ctx.stroke();
+      }
+    }
+
+    for (const xIn of sr.vert_cuts) {
+      const x = toX(xIn);
+      if (gPx > 1) {
+        ctx.fillStyle = "rgba(236, 72, 153, 0.12)";
+        ctx.fillRect(x - gPx / 2, oy, gPx, sheetPxH);
+      }
+      ctx.strokeStyle = "#db2777";
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(x, oy);
+      ctx.lineTo(x, oy + sheetPxH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      if (payload.trim_ticks) {
+        ctx.strokeStyle = "#4b5563";
+        ctx.lineWidth = 1.5;
+        const inset = Math.max(0.14, payload.margin_bottom) * pxPerIn;
+        const tick = (4.5 / 25.4) * pxPerIn;
+        ctx.beginPath();
+        ctx.moveTo(x, oy + sheetPxH - inset);
+        ctx.lineTo(x, oy + sheetPxH - inset - tick);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  // Slots & Cyan Cut Lines
+  const bleedPx = payload.bleed * pxPerIn;
+  const radiusPx = payload.corner_radius * pxPerIn;
+
+  for (const slot of layout.slots) {
+    const cx = toX(slot.cx);
+    const cy = toY(slot.cy);
+    const w = slot.w * pxPerIn;
+    const h = slot.h * pxPerIn;
+    const bw = w + 2 * bleedPx;
+    const bh = h + 2 * bleedPx;
+    const br = payload.shape === "rounded_rect" ? radiusPx + bleedPx : 0;
+
+    if (!slot.enabled) {
+      ctx.save();
+      traceShape(ctx, payload.shape, cx, cy, w, h, radiusPx);
+      ctx.fillStyle = "rgba(148, 163, 184, 0.18)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(100, 116, 139, 0.55)";
+      ctx.setLineDash([3, 3]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+      continue;
+    }
+
+    const art = state.artworks.find((a) => a.id === slot.art_id);
+    if (art && art.img && art.img.complete) {
+      const tr = getArtTransform(art.id);
+      ctx.save();
+      traceShape(ctx, payload.shape, cx, cy, bw, bh, br);
+      ctx.clip();
+
+      ctx.translate(cx, cy);
+      if (slot.rotated) ctx.rotate(-Math.PI / 2);
+
+      const targetW = slot.rotated ? bh : bw;
+      const targetH = slot.rotated ? bw : bh;
+      const offX = (tr.pan_x || 0) * targetW;
+      const offY = (tr.pan_y || 0) * targetH;
+      ctx.translate(offX, offY);
+
+      if (tr.rotation) ctx.rotate((tr.rotation * Math.PI) / 180);
+
+      const iw = art.img.naturalWidth || 1;
+      const ih = art.img.naturalHeight || 1;
+      const effIw = (tr.rotation % 180 !== 0) ? ih : iw;
+      const effIh = (tr.rotation % 180 !== 0) ? iw : ih;
+      const s =
+        (tr.fit === "contain"
+          ? Math.min(targetW / effIw, targetH / effIh)
+          : Math.max(targetW / effIw, targetH / effIh)) * (tr.zoom || 1.0);
+      ctx.drawImage(art.img, (-iw * s) / 2, (-ih * s) / 2, iw * s, ih * s);
+      ctx.restore();
+    } else {
+      ctx.save();
+      traceShape(ctx, payload.shape, cx, cy, bw, bh, br);
+      ctx.fillStyle = "rgba(8, 145, 178, 0.08)";
+      ctx.fill();
+      ctx.restore();
+    }
+
+    if (bleedPx > 0.8) {
+      ctx.save();
+      traceShape(ctx, payload.shape, cx, cy, bw, bh, br);
+      ctx.strokeStyle = "rgba(239, 68, 68, 0.45)";
+      ctx.lineWidth = 0.8;
+      ctx.setLineDash([2, 2]);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.save();
+    traceShape(ctx, payload.shape, cx, cy, w, h, radiusPx);
+    ctx.strokeStyle = state.hoverSlot === slot.index ? "#f97316" : "#06b6d4";
+    ctx.lineWidth = state.hoverSlot === slot.index ? 2.2 : 1.25;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 7mm x 1mm Black L-marks
+  const m = layout.marks;
+  const arm = (payload.mark_length_mm / 25.4) * pxPerIn;
+  const thick = Math.max(1.5, (payload.mark_stroke_mm / 25.4) * pxPerIn);
+  const half = thick / 2;
+
+  const mx0 = toX(m.left);
+  const mx1 = toX(m.right);
+  const my0 = toY(m.bottom);
+  const my1 = toY(m.top);
+
+  ctx.fillStyle = "#000000";
+  ctx.fillRect(mx0 - half, my0 - half, arm + half, thick);
+  ctx.fillRect(mx0 - half, my0 - arm, thick, arm + half);
+  ctx.fillRect(mx1 - arm, my0 - half, arm + half, thick);
+  ctx.fillRect(mx1 - half, my0 - arm, thick, arm + half);
+  ctx.fillRect(mx1 - arm, my1 - half, arm + half, thick);
+  ctx.fillRect(mx1 - half, my1 - half, thick, arm + half);
+  ctx.fillRect(mx0 - half, my1 - half, arm + half, thick);
+  ctx.fillRect(mx0 - half, my1 - half, thick, arm + half);
+
+  const triW = (2.4 / 25.4) * pxPerIn;
+  const triH = (2.0 / 25.4) * pxPerIn;
+  const tx = mx0 + (3.5 / 25.4) * pxPerIn;
+  const ty = my0 + half + (1.8 / 25.4) * pxPerIn;
+  ctx.beginPath();
+  ctx.moveTo(tx, ty);
+  ctx.lineTo(tx - triW / 2, ty + triH);
+  ctx.lineTo(tx + triW / 2, ty + triH);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = "rgba(0,0,0,0.16)";
+  ctx.lineWidth = 0.75;
+  ctx.setLineDash([4, 4]);
+  ctx.strokeRect(mx0, my1, mx1 - mx0, my0 - my1);
+  ctx.setLineDash([]);
+
+  drawCropPreview();
+}
+
+function getArtTransform(artId) {
+  if (!state.artTransforms[artId]) {
+    state.artTransforms[artId] = { fit: "cover", zoom: 1.0, rotation: 0, pan_x: 0, pan_y: 0 };
+  }
+  const tr = state.artTransforms[artId];
+  if (typeof tr.pan_x !== "number") tr.pan_x = 0;
+  if (typeof tr.pan_y !== "number") tr.pan_y = 0;
+  return tr;
+}
+
+function clampPan(tr) {
+  const limit = Math.max(0.85, (tr.zoom || 1.0) * 0.85);
+  tr.pan_x = Math.max(-limit, Math.min(limit, tr.pan_x));
+  tr.pan_y = Math.max(-limit, Math.min(limit, tr.pan_y));
+}
+
+function drawCropPreview() {
+  const canvas = $("cropCanvas");
+  if (!canvas || !state.activeArtId) return;
+  const art = state.artworks.find((a) => a.id === state.activeArtId);
+  if (!art || !art.img || !art.img.complete) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const size = 116;
+  if (canvas.width !== Math.round(size * dpr)) {
+    canvas.width = Math.round(size * dpr);
+    canvas.height = Math.round(size * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  ctx.clearRect(0, 0, size, size);
+  ctx.fillStyle = "#181c24";
+  ctx.fillRect(0, 0, size, size);
+
+  const payload = getPayload();
+  const lw = payload.width + 2 * payload.bleed;
+  const lh = (payload.shape === "circle" ? payload.width : payload.height) + 2 * payload.bleed;
+  const pad = 10;
+  const scaleBox = Math.min((size - pad * 2) / lw, (size - pad * 2) / lh);
+  const bw = lw * scaleBox;
+  const bh = lh * scaleBox;
+  const br = payload.shape === "rounded_rect" ? (payload.corner_radius + payload.bleed) * scaleBox : 0;
+  const cx = size / 2;
+  const cy = size / 2;
+
+  const tr = getArtTransform(art.id);
+  ctx.save();
+  traceShape(ctx, payload.shape, cx, cy, bw, bh, br);
+  ctx.fillStyle = "#ffffff";
+  ctx.fill();
+  ctx.clip();
+
+  ctx.translate(cx + tr.pan_x * bw, cy + tr.pan_y * bh);
+  if (tr.rotation) ctx.rotate((tr.rotation * Math.PI) / 180);
+
+  const iw = art.img.naturalWidth || 1;
+  const ih = art.img.naturalHeight || 1;
+  const effIw = (tr.rotation % 180 !== 0) ? ih : iw;
+  const effIh = (tr.rotation % 180 !== 0) ? iw : ih;
+  const s =
+    (tr.fit === "contain"
+      ? Math.min(bw / effIw, bh / effIh)
+      : Math.max(bw / effIw, bh / effIh)) * (tr.zoom || 1.0);
+  ctx.drawImage(art.img, (-iw * s) / 2, (-ih * s) / 2, iw * s, ih * s);
+  ctx.restore();
+
+  // Cut shape outline & subtle center crosshair
+  ctx.save();
+  traceShape(ctx, payload.shape, cx, cy, bw, bh, br);
+  ctx.strokeStyle = "#22d3ee";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(255,255,255,0.4)";
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  ctx.moveTo(cx - 8, cy); ctx.lineTo(cx + 8, cy);
+  ctx.moveTo(cx, cy - 8); ctx.lineTo(cx, cy + 8);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function hitTestSlot(evt) {
+  if (!state.layout) return -1;
+  const canvas = $("sheetCanvas");
+  const rect = canvas.getBoundingClientRect();
+  const px = evt.clientX - rect.left;
+  const py = evt.clientY - rect.top;
+  const xIn = (px - canvasTransform.ox) / canvasTransform.pxPerIn;
+  const yIn = canvasTransform.sheetH - (py - canvasTransform.oy) / canvasTransform.pxPerIn;
+
+  for (const s of state.layout.slots) {
+    if (Math.abs(xIn - s.cx) <= s.w / 2 && Math.abs(yIn - s.cy) <= s.h / 2) {
+      return s.index;
+    }
+  }
+  return -1;
+}
+
+function renderArtTray() {
+  const tray = $("artTray");
+  tray.innerHTML = "";
+  for (const art of state.artworks) {
+    const chip = document.createElement("div");
+    chip.className = "art-chip" + (art.id === state.activeArtId ? " active" : "");
+    chip.title = `${art.name} (${art.width}×${art.height}px)`;
+
+    const img = document.createElement("img");
+    img.src = art.url;
+    img.alt = art.name;
+    chip.appendChild(img);
+
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "art-chip-del";
+    del.textContent = "×";
+    del.title = "Remove artwork";
+    del.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const res = await fetch(`/api/artworks/${art.id}`, { method: "DELETE" });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: "Cannot delete artwork" }));
+        showToast(err.detail, 4500);
+        return;
+      }
+      state.artworks = state.artworks.filter((a) => a.id !== art.id);
+      for (const [k, v] of Object.entries(state.slotArtMap)) {
+        if (v === art.id) delete state.slotArtMap[k];
+      }
+      if (state.activeArtId === art.id) {
+        state.activeArtId = state.artworks[0]?.id || null;
+      }
+      syncArtControls();
+      renderArtTray();
+      scheduleLayout(false);
+    });
+    chip.appendChild(del);
+
+    chip.addEventListener("click", () => {
+      state.activeArtId = art.id;
+      syncArtControls();
+      renderArtTray();
+      scheduleLayout(false);
+    });
+
+    tray.appendChild(chip);
+  }
+  syncArtControls();
+}
+
+function syncArtControls() {
+  const box = $("artControls");
+  if (!state.activeArtId) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  const tr = getArtTransform(state.activeArtId);
+  $("artFit").value = tr.fit;
+  $("artRotation").value = String(tr.rotation);
+  const zPct = Math.round((tr.zoom || 1.0) * 100);
+  $("artZoom").value = String(zPct);
+  $("artZoomVal").textContent = `${zPct}%`;
+  drawCropPreview();
+}
+
+async function uploadFiles(files) {
+  for (const file of files) {
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await fetch("/api/artworks", { method: "POST", body: fd });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: "Upload failed" }));
+      showToast(`Upload failed: ${err.detail}`);
+      continue;
+    }
+    const art = await res.json();
+    const img = new Image();
+    img.onload = () => drawSheet();
+    img.src = art.url;
+    art.img = img;
+    state.artworks.push(art);
+    state.activeArtId = art.id;
+    state.artTransforms[art.id] = { fit: "cover", zoom: 1.0, rotation: 0, pan_x: 0, pan_y: 0 };
+    if ($("jobName").value === "labels") {
+      $("jobName").value = art.name;
+    }
+  }
+  renderArtTray();
+  scheduleLayout(false);
+}
+
+// --- Direct Printer & Romeo Status ---
+
+async function checkPrinterStatus() {
+  const dot = $("printerStatusDot");
+  const text = $("printerStatusText");
+  dot.className = "status-dot";
+  const ip = $("printerIp").value.trim();
+  const port = $("printerPort").value.trim();
+  if (!ip) {
+    text.textContent = "Printer: Set IP";
+    return;
+  }
+  text.textContent = "Printer…";
+  try {
+    const res = await fetch(`/api/printer/status?ip=${encodeURIComponent(ip)}&port=${encodeURIComponent(port)}`);
+    const data = await res.json();
+    if (data.unconfigured) {
+      text.textContent = "Printer: Set IP";
+    } else if (data.online) {
+      dot.classList.add("online");
+      const shortModel = (data.model || "Printer").replace("EPSON ", "").replace(" Series", "");
+      text.textContent = `${shortModel} · ${data.state || "Ready"}`;
+    } else {
+      dot.classList.add("offline");
+      text.textContent = `Printer Offline`;
+    }
+  } catch {
+    dot.classList.add("offline");
+    text.textContent = "Printer Offline";
+  }
+}
+
+async function checkRomeoStatus() {
+  const dot = $("romeoStatusDot");
+  const text = $("romeoStatusText");
+  dot.className = "status-dot";
+  const ip = $("romeoIp").value.trim();
+  const port = $("romeoPort").value.trim();
+  const label = state.machineModel === "juliet" ? "Juliet" : "Romeo";
+  if (!ip) {
+    text.textContent = `${label}: Set IP`;
+    return;
+  }
+  text.textContent = `${label}…`;
+  try {
+    const res = await fetch(`/api/romeo/status?ip=${encodeURIComponent(ip)}&port=${encodeURIComponent(port)}`);
+    const data = await res.json();
+    if (data.unconfigured) {
+      text.textContent = `${label}: Set IP`;
+    } else if (data.online) {
+      dot.classList.add("online");
+      text.textContent = `${label} · ${data.version}`;
+    } else {
+      dot.classList.add("offline");
+      text.textContent = `${label} Offline`;
+    }
+  } catch {
+    dot.classList.add("offline");
+    text.textContent = `${label} Offline`;
+  }
+}
+
+async function scanLanDevices() {
+  const btn = $("btnScanLan");
+  const box = $("discoverResults");
+  btn.disabled = true;
+  btn.textContent = "Scanning LAN…";
+  box.classList.remove("hidden");
+  box.textContent = "Scanning Wi-Fi for IPP printers and Siser cutters (takes ~3–5s)…";
+  try {
+    const res = await fetch("/api/discover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        romeo_ip: $("romeoIp").value.trim(),
+        printer_ip: $("printerIp").value.trim(),
+      }),
+    });
+    const data = await res.json();
+    box.innerHTML = "";
+    const printers = data.printers || [];
+    const cutters = data.cutters || [];
+    if (!printers.length && !cutters.length) {
+      box.textContent = `No devices found on ${(data.subnets_scanned || []).join(", ") || "LAN"}. Enter IPs manually below.`;
+      return;
+    }
+    for (const p of printers) {
+      const row = document.createElement("div");
+      row.className = "discover-item";
+      const lbl = document.createElement("span");
+      lbl.textContent = `Printer: ${p.model} (${p.ip}:${p.port})`;
+      const useBtn = document.createElement("button");
+      useBtn.type = "button";
+      useBtn.className = "btn btn-ghost btn-xs";
+      useBtn.textContent = "Use";
+      useBtn.addEventListener("click", () => {
+        $("printerIp").value = p.ip;
+        $("printerPort").value = p.port;
+        checkPrinterStatus();
+        showToast(`Selected printer ${p.model} (${p.ip})`);
+      });
+      row.append(lbl, useBtn);
+      box.appendChild(row);
+    }
+    for (const c of cutters) {
+      const row = document.createElement("div");
+      row.className = "discover-item";
+      const lbl = document.createElement("span");
+      lbl.textContent = `Cutter: ${c.model} ${c.version} (${c.ip}:${c.port})`;
+      const useBtn = document.createElement("button");
+      useBtn.type = "button";
+      useBtn.className = "btn btn-ghost btn-xs";
+      useBtn.textContent = "Use";
+      useBtn.addEventListener("click", () => {
+        $("romeoIp").value = c.ip;
+        $("romeoPort").value = c.port;
+        checkRomeoStatus();
+        showToast(`Selected Siser cutter (${c.ip})`);
+      });
+      row.append(lbl, useBtn);
+      box.appendChild(row);
+    }
+  } catch (err) {
+    box.textContent = `Scan failed: ${err}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Scan LAN for Printer & Cutter";
+  }
+}
+
+function openPrintDialog(savedProject = null) {
+  state.pendingPrintProject = savedProject;
+  const p = getPayload();
+  if (savedProject) {
+    $("printModalTitle").textContent = `Print "${savedProject.name}"`;
+    $("printModalSub").textContent =
+      `Direct 1:1 360 DPI PWG Raster to ${p.printer_ip} · ${savedProject.summary}`;
+  } else {
+    $("printModalTitle").textContent = `Print ${p.sheet_w}" × ${p.sheet_h}" Sheet`;
+    $("printModalSub").textContent =
+      `Sends an exact 1:1 360 DPI bordered raster (3 mm margins, zero scaling) straight to ${p.printer_ip}:${p.printer_port}.`;
+  }
+  $("printDialog").showModal();
+}
+
+async function triggerBrowserPrint(pdfBlob) {
+  const url = URL.createObjectURL(pdfBlob);
+  const frame = $("browserPrintFrame");
+  frame.src = url;
+  frame.onload = () => {
+    try {
+      frame.contentWindow.focus();
+      frame.contentWindow.print();
+    } catch {
+      window.open(url, "_blank");
+    }
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  };
+}
+
+async function executeDirectPrint() {
+  const btn = $("btnPrintDirect");
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = "Sending to Printer…";
+  try {
+    const p = getPayload();
+    let res;
+    if (state.pendingPrintProject) {
+      const qs = new URLSearchParams({
+        ip: p.printer_ip,
+        port: String(p.printer_port),
+        media_source: p.printer_media_source,
+        media_type: p.printer_media_type,
+        quality: String(p.printer_quality),
+        copies: String(p.printer_copies),
+      });
+      res = await fetch(`/api/projects/${state.pendingPrintProject.id}/print?${qs.toString()}`, {
+        method: "POST",
+      });
+    } else {
+      res = await fetch("/api/printer/print", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(p),
+      });
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(`Print failed: ${data.detail || "Printer error"}`, 6000);
+    } else {
+      $("printDialog").close();
+      showToast(
+        `Sent to ET-8550 (Job #${data.job_id ?? "ok"}, ${data.raster_px}, ${data.elapsed_s}s)!`,
+        5000
+      );
+      checkPrinterStatus();
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+// --- Project Library ---
+
+async function refreshLibraryData() {
+  const params = new URLSearchParams();
+  if (state.libFolder && state.libFolder !== "__all__") params.set("folder", state.libFolder);
+  if (state.libTag) params.set("tag", state.libTag);
+  if (state.libSearch.trim()) params.set("q", state.libSearch.trim());
+
+  const res = await fetch(`/api/projects?${params.toString()}`);
+  if (!res.ok) return;
+  const data = await res.json();
+  $("libCount").textContent = String(data.total);
+  state.libFoldersList = data.folders.map((f) => f.name);
+
+  const dl = $("folderDatalist");
+  dl.innerHTML = "";
+  for (const f of data.folders) {
+    const opt = document.createElement("option");
+    opt.value = f.name;
+    dl.appendChild(opt);
+  }
+
+  const fWrap = $("libFolders");
+  fWrap.innerHTML = "";
+  const allBtn = document.createElement("button");
+  allBtn.type = "button";
+  allBtn.className = "pill" + (state.libFolder === "__all__" ? " active" : "");
+  allBtn.textContent = `All (${data.total})`;
+  allBtn.addEventListener("click", () => {
+    state.libFolder = "__all__";
+    refreshLibraryData();
+  });
+  fWrap.appendChild(allBtn);
+
+  for (const f of data.folders) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pill" + (state.libFolder === f.name ? " active" : "");
+    btn.textContent = `${f.name} (${f.count})`;
+    btn.addEventListener("click", () => {
+      state.libFolder = f.name;
+      refreshLibraryData();
+    });
+    fWrap.appendChild(btn);
+  }
+
+  const tWrap = $("libTags");
+  tWrap.innerHTML = "";
+  for (const t of data.tags) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "tag-chip" + (state.libTag === t.name ? " active" : "");
+    chip.textContent = `#${t.name} (${t.count})`;
+    chip.addEventListener("click", () => {
+      state.libTag = state.libTag === t.name ? null : t.name;
+      refreshLibraryData();
+    });
+    tWrap.appendChild(chip);
+  }
+
+  const list = $("libList");
+  list.innerHTML = "";
+  if (!data.projects.length) {
+    const empty = document.createElement("div");
+    empty.className = "lib-empty";
+    empty.textContent = data.total === 0
+      ? 'No saved projects yet. Set up a sheet and click "Save" to build your library.'
+      : "No projects match the current folder/tag/search filter.";
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const proj of data.projects) {
+    const card = document.createElement("div");
+    card.className = "lib-card";
+
+    const thumb = document.createElement("div");
+    thumb.className = "lib-thumb";
+    if (proj.thumb_url) {
+      const img = document.createElement("img");
+      img.src = proj.thumb_url;
+      img.alt = proj.name;
+      thumb.appendChild(img);
+    } else {
+      thumb.textContent = "NO ART";
+    }
+    card.appendChild(thumb);
+
+    const info = document.createElement("div");
+    info.className = "lib-info";
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "lib-title-row";
+    const title = document.createElement("span");
+    title.className = "lib-title";
+    title.textContent = proj.name;
+    const folder = document.createElement("span");
+    folder.className = "lib-folder";
+    folder.textContent = proj.folder;
+    titleRow.append(title, folder);
+    info.appendChild(titleRow);
+
+    const sum = document.createElement("div");
+    sum.className = "lib-summary";
+    const dateStr = (proj.updated_at || "").slice(0, 10);
+    sum.textContent = `${proj.summary}${proj.notes ? ` · ${proj.notes}` : ""} · ${dateStr}`;
+    info.appendChild(sum);
+
+    if (proj.tags.length) {
+      const tagsRow = document.createElement("div");
+      tagsRow.className = "lib-tags";
+      for (const tg of proj.tags) {
+        const pill = document.createElement("span");
+        pill.className = "lib-tag-pill";
+        pill.textContent = `#${tg}`;
+        tagsRow.appendChild(pill);
+      }
+      info.appendChild(tagsRow);
+    }
+    card.appendChild(info);
+
+    const actions = document.createElement("div");
+    actions.className = "lib-actions";
+
+    const btnLoad = document.createElement("button");
+    btnLoad.type = "button";
+    btnLoad.className = "btn btn-secondary btn-sm";
+    btnLoad.textContent = "Load";
+    btnLoad.addEventListener("click", () => {
+      applyProjectToEditor(proj);
+      $("libraryDialog").close();
+      showToast(`Loaded "${proj.name}"`);
+    });
+
+    const btnPrint = document.createElement("button");
+    btnPrint.type = "button";
+    btnPrint.className = "btn btn-print btn-sm";
+    btnPrint.textContent = "Print";
+    btnPrint.addEventListener("click", () => openPrintDialog(proj));
+
+    const btnCut = document.createElement("button");
+    btnCut.type = "button";
+    btnCut.className = "btn btn-primary btn-sm";
+    btnCut.textContent = "Cut";
+    btnCut.addEventListener("click", () => {
+      const ip = $("romeoIp").value.trim();
+      const port = $("romeoPort").value.trim();
+      openCutConfirm(
+        `Cut "${proj.name}" on Siser Romeo?`,
+        `Target: ${ip}:${port} · ${proj.summary}`,
+        async () => {
+          showToast(`Sending "${proj.name}" to Siser Romeo…`);
+          const res = await fetch(
+            `/api/projects/${proj.id}/cut?ip=${encodeURIComponent(ip)}&port=${encodeURIComponent(port)}`,
+            { method: "POST" }
+          );
+          const out = await res.json().catch(() => ({}));
+          if (!res.ok) showToast(`Cut failed: ${out.detail || "Error"}`, 5000);
+          else showToast(`Sent "${proj.name}" (${out.bytes_sent} bytes) — scanning marks!`, 5000);
+        }
+      );
+    });
+
+    const btnDel = document.createElement("button");
+    btnDel.type = "button";
+    btnDel.className = "btn btn-danger btn-sm";
+    btnDel.textContent = "Delete";
+    btnDel.addEventListener("click", async () => {
+      if (!confirm(`Delete saved project "${proj.name}"?`)) return;
+      await fetch(`/api/projects/${proj.id}`, { method: "DELETE" });
+      if (state.currentProject?.id === proj.id) state.currentProject = null;
+      refreshLibraryData();
+      showToast(`Deleted "${proj.name}"`);
+    });
+
+    actions.append(btnLoad, btnPrint, btnCut, btnDel);
+    card.appendChild(actions);
+    list.appendChild(card);
+  }
+}
+
+function applyProjectToEditor(proj) {
+  const c = proj.config;
+  state.currentProject = {
+    id: proj.id,
+    name: proj.name,
+    folder: proj.folder,
+    tags: proj.tags,
+    notes: proj.notes,
+  };
+
+  $("jobName").value = c.job_name || proj.name;
+  $("sheetW").value = c.sheet_w ?? 13;
+  $("sheetH").value = c.sheet_h ?? 19;
+  document.querySelectorAll("#paperPresets .pill").forEach((b) => {
+    const match = parseFloat(b.dataset.w) === Number(c.sheet_w) && parseFloat(b.dataset.h) === Number(c.sheet_h);
+    b.classList.toggle("active", match);
+  });
+
+  const tb = c.top_band ?? 1.5;
+  $("topBand").value = tb;
+  $("topBandRange").value = Math.min(4, tb);
+  $("topBandVal").textContent = `${Number(tb).toFixed(2)}"`;
+  $("marginLeft").value = c.margin_left ?? 0.15;
+  $("marginRight").value = c.margin_right ?? 0.15;
+  $("marginBottom").value = c.margin_bottom ?? 0.15;
+  $("markLengthMm").value = c.mark_length_mm ?? 7;
+  $("markStrokeMm").value = c.mark_stroke_mm ?? 1;
+  $("markBufferMm").value = c.mark_buffer_mm ?? 0.5;
+
+  state.splitMode = c.split_mode || "none";
+  $("splitRows").value = c.split_rows ?? 2;
+  $("splitCols").value = c.split_cols ?? 1;
+  $("gutterIn").value = c.gutter_in ?? 0.25;
+  $("gutterInBox").value = c.gutter_in ?? 0.25;
+  $("boxW").value = c.box_w ?? 14;
+  $("boxH").value = c.box_h ?? 10;
+  $("boxClearance").value = c.box_clearance ?? 0.25;
+  $("trimTicks").checked = c.trim_ticks ?? true;
+  syncSplitUI();
+
+  state.shape = c.shape || "circle";
+  document.querySelectorAll("#shapePresets .pill").forEach((b) => {
+    b.classList.toggle("active", b.dataset.shape === state.shape);
+  });
+  const isCircle = state.shape === "circle";
+  $("lblWidthLabel").firstChild.textContent = isCircle ? "Diameter (in)" : "Width (in)";
+  $("lblHeightWrap").classList.toggle("hidden", isCircle);
+  $("lblRadiusWrap").classList.toggle("hidden", state.shape !== "rounded_rect");
+  $("labelW").value = c.width ?? 3.1;
+  $("labelH").value = c.height ?? 3.1;
+  $("cornerRadius").value = c.corner_radius ?? 0.25;
+  $("bleed").value = c.bleed ?? 0;
+  $("gap").value = c.gap ?? 0.06;
+  state.packMode = c.pack_mode || "auto";
+  $("showCutLinesPdf").checked = Boolean(c.show_cut_lines);
+
+  $("scaleX").value = ((c.scale_x ?? 1.0) * 100).toFixed(1);
+  $("scaleY").value = ((c.scale_y ?? 1.0) * 100).toFixed(1);
+  $("offsetXMm").value = c.offset_x_mm ?? 0;
+  $("offsetYMm").value = c.offset_y_mm ?? 0;
+  $("overcutMm").value = c.overcut_mm ?? 0.5;
+
+  state.disabledIndices = new Set(c.disabled_indices || []);
+  state.slotArtMap = { ...(c.slot_art_map || {}) };
+  state.artTransforms = { ...(c.art_transforms || {}) };
+  if (c.default_art_id && state.artworks.some((a) => a.id === c.default_art_id)) {
+    state.activeArtId = c.default_art_id;
+  }
+  renderArtTray();
+  fetchLayout();
+}
+
+function openSaveProjectDialog() {
+  const cur = state.currentProject;
+  $("saveModalTitle").textContent = cur ? `Save Project ("${cur.name}")` : "Save Project to Library";
+  $("projName").value = cur ? cur.name : ($("jobName").value.trim() || "Untitled Labels");
+  $("projFolder").value = cur ? cur.folder : "General";
+  $("projTags").value = cur ? cur.tags.join(", ") : "";
+  $("projNotes").value = cur ? cur.notes : "";
+  $("btnSaveAsNew").classList.toggle("hidden", !cur);
+  $("btnSubmitSave").textContent = cur ? "Update Project" : "Save Project";
+  $("saveProjectDialog").showModal();
+}
+
+async function submitSaveProject(saveAsNew = false) {
+  const name = $("projName").value.trim() || "Untitled Labels";
+  const folder = $("projFolder").value.trim() || "General";
+  const tags = $("projTags").value
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const notes = $("projNotes").value.trim();
+
+  const body = {
+    id: !saveAsNew && state.currentProject ? state.currentProject.id : null,
+    name,
+    folder,
+    tags,
+    notes,
+    config: getPayload(),
+  };
+
+  const res = await fetch("/api/projects", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    showToast("Failed to save project");
+    return;
+  }
+  const saved = await res.json();
+  state.currentProject = {
+    id: saved.id,
+    name: saved.name,
+    folder: saved.folder,
+    tags: saved.tags,
+    notes: saved.notes,
+  };
+  $("jobName").value = saved.name;
+  $("saveProjectDialog").close();
+  await refreshLibraryData();
+  updateMeta();
+  showToast(`Saved "${saved.name}" to ${saved.folder}`);
+}
+
+async function loadInitialState() {
+  syncThemePickerUI();
+  try {
+    const [settingsRes, artRes] = await Promise.all([
+      fetch("/api/settings"),
+      fetch("/api/artworks"),
+    ]);
+    if (settingsRes.ok) {
+      const s = await settingsRes.json();
+      state.machineModel = s.machine_model === "juliet" ? "juliet" : "romeo";
+      document.querySelectorAll("#machinePresets .pill").forEach((b) => {
+        b.classList.toggle("active", b.dataset.machine === state.machineModel);
+      });
+      $("romeoIp").value = s.romeo_ip ?? "";
+      $("romeoPort").value = s.romeo_port ?? 8080;
+      $("printerIp").value = s.printer_ip ?? "";
+      $("printerPort").value = s.printer_port ?? 631;
+      $("printMediaSource").value = s.printer_media_source ?? "rear";
+      $("printMediaType").value = s.printer_media_type ?? "photographic-glossy";
+      $("printQuality").value = String(s.printer_quality ?? 4);
+      $("topBand").value = s.top_band ?? 1.5;
+      $("topBandRange").value = s.top_band ?? 1.5;
+      $("topBandVal").textContent = `${Number(s.top_band ?? 1.5).toFixed(2)}"`;
+      $("marginLeft").value = s.margin_left ?? 0.15;
+      $("marginRight").value = s.margin_right ?? 0.15;
+      $("marginBottom").value = s.margin_bottom ?? 0.15;
+      $("markBufferMm").value = s.mark_buffer_mm ?? 0.5;
+      $("markLengthMm").value = s.mark_length_mm ?? 7.0;
+      $("markStrokeMm").value = s.mark_stroke_mm ?? 1.0;
+      $("scaleX").value = ((s.scale_x ?? 1.0) * 100).toFixed(1);
+      $("scaleY").value = ((s.scale_y ?? 1.0) * 100).toFixed(1);
+      $("offsetXMm").value = s.offset_x_mm ?? 0.0;
+      $("offsetYMm").value = s.offset_y_mm ?? 0.0;
+      $("overcutMm").value = s.overcut_mm ?? 0.5;
+    }
+    if (artRes.ok) {
+      const list = await artRes.json();
+      state.artworks = list.map((a) => {
+        const img = new Image();
+        img.onload = () => drawSheet();
+        img.src = a.url;
+        return { ...a, img };
+      });
+      if (state.artworks.length > 0) {
+        state.activeArtId = state.artworks[state.artworks.length - 1].id;
+      }
+      renderArtTray();
+    }
+  } catch (err) {
+    console.error("Init error:", err);
+  }
+  syncSplitUI();
+  await Promise.all([fetchLayout(), refreshLibraryData()]);
+  checkPrinterStatus();
+  checkRomeoStatus();
+}
+
+async function downloadFromEndpoint(url, payload, fallbackFilename) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Export failed" }));
+    showToast(`Error: ${err.detail}`);
+    return;
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get("Content-Disposition") || "";
+  const match = cd.match(/filename="([^"]+)"/);
+  const filename = match ? match[1] : fallbackFilename;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  showToast(`Downloaded ${filename}`);
+}
+
+function openCutConfirm(title, details, onConfirm) {
+  $("confirmCutTitle").textContent = title;
+  $("confirmCutDetails").textContent = details;
+  state.pendingCutAction = onConfirm;
+  $("confirmCutDialog").showModal();
+}
+
+function bindEvents() {
+  // Theme picker
+  $("btnTheme").addEventListener("click", () => {
+    syncThemePickerUI();
+    $("themeDialog").showModal();
+  });
+  $("btnCloseTheme").addEventListener("click", () => $("themeDialog").close());
+  document.querySelectorAll("#schemePicker .pill").forEach((btn) => {
+    btn.addEventListener("click", () => applyTheme(btn.dataset.scheme, getStoredPalette()));
+  });
+  document.querySelectorAll("#palettePicker .palette-card").forEach((btn) => {
+    btn.addEventListener("click", () => applyTheme(getStoredScheme(), btn.dataset.palette));
+  });
+
+  // Dropzone
+  const dz = $("dropzone");
+  const fi = $("fileInput");
+  fi.addEventListener("change", (e) => {
+    if (e.target.files?.length) uploadFiles(e.target.files);
+    fi.value = "";
+  });
+  dz.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dz.classList.add("dragover");
+  });
+  dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+  dz.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dz.classList.remove("dragover");
+    if (e.dataTransfer.files?.length) uploadFiles(e.dataTransfer.files);
+  });
+
+  // Art transform controls & interactive pan/crop dragging
+  $("artFit").addEventListener("change", () => {
+    if (!state.activeArtId) return;
+    getArtTransform(state.activeArtId).fit = $("artFit").value;
+    drawSheet();
+  });
+  $("artRotation").addEventListener("change", () => {
+    if (!state.activeArtId) return;
+    getArtTransform(state.activeArtId).rotation = parseInt($("artRotation").value, 10) || 0;
+    drawSheet();
+  });
+  $("artZoom").addEventListener("input", () => {
+    if (!state.activeArtId) return;
+    const pct = parseInt($("artZoom").value, 10) || 100;
+    $("artZoomVal").textContent = `${pct}%`;
+    const tr = getArtTransform(state.activeArtId);
+    tr.zoom = pct / 100.0;
+    clampPan(tr);
+    drawSheet();
+  });
+  $("btnCenterPan").addEventListener("click", () => {
+    if (!state.activeArtId) return;
+    const tr = getArtTransform(state.activeArtId);
+    tr.pan_x = 0;
+    tr.pan_y = 0;
+    drawSheet();
+  });
+
+  // Mini crop preview drag-to-pan & scroll-to-zoom
+  const cropEl = $("cropCanvas");
+  let cropDrag = null;
+  cropEl.addEventListener("pointerdown", (e) => {
+    if (!state.activeArtId) return;
+    const tr = getArtTransform(state.activeArtId);
+    cropDrag = { x: e.clientX, y: e.clientY, panX: tr.pan_x, panY: tr.pan_y };
+    cropEl.setPointerCapture(e.pointerId);
+  });
+  cropEl.addEventListener("pointermove", (e) => {
+    if (!cropDrag || !state.activeArtId) return;
+    const payload = getPayload();
+    const lw = payload.width + 2 * payload.bleed;
+    const lh = (payload.shape === "circle" ? payload.width : payload.height) + 2 * payload.bleed;
+    const scaleBox = Math.min(96 / lw, 96 / lh);
+    const bw = lw * scaleBox;
+    const bh = lh * scaleBox;
+    const tr = getArtTransform(state.activeArtId);
+    tr.pan_x = cropDrag.panX + (e.clientX - cropDrag.x) / bw;
+    tr.pan_y = cropDrag.panY + (e.clientY - cropDrag.y) / bh;
+    clampPan(tr);
+    drawSheet();
+  });
+  cropEl.addEventListener("pointerup", () => { cropDrag = null; });
+  cropEl.addEventListener("pointercancel", () => { cropDrag = null; });
+  cropEl.addEventListener("wheel", (e) => {
+    if (!state.activeArtId) return;
+    e.preventDefault();
+    const cur = parseInt($("artZoom").value, 10) || 100;
+    const next = Math.max(70, Math.min(250, cur + (e.deltaY < 0 ? 5 : -5)));
+    $("artZoom").value = String(next);
+    $("artZoomVal").textContent = `${next}%`;
+    const tr = getArtTransform(state.activeArtId);
+    tr.zoom = next / 100.0;
+    clampPan(tr);
+    drawSheet();
+  }, { passive: false });
+
+  // Machine model & Scan LAN
+  document.querySelectorAll("#machinePresets .pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#machinePresets .pill").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.machineModel = btn.dataset.machine;
+      updateMeta();
+      checkRomeoStatus();
+    });
+  });
+  $("btnScanLan").addEventListener("click", scanLanDevices);
+  $("btnApplyAll").addEventListener("click", () => {
+    state.slotArtMap = {};
+    scheduleLayout(false);
+    showToast("Applied active image to all slots");
+  });
+  $("btnEnableAll").addEventListener("click", () => {
+    state.disabledIndices.clear();
+    scheduleLayout(false);
+  });
+
+  // Paper presets
+  document.querySelectorAll("#paperPresets .pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#paperPresets .pill").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      $("sheetW").value = btn.dataset.w;
+      $("sheetH").value = btn.dataset.h;
+      scheduleLayout(true);
+    });
+  });
+
+  $("btnFlipPaper").addEventListener("click", () => {
+    const w = $("sheetW").value;
+    $("sheetW").value = $("sheetH").value;
+    $("sheetH").value = w;
+    document.querySelectorAll("#paperPresets .pill").forEach((b) => b.classList.remove("active"));
+    scheduleLayout(true);
+  });
+
+  // Top band sync
+  $("topBandRange").addEventListener("input", () => {
+    const v = parseFloat($("topBandRange").value);
+    $("topBand").value = v;
+    $("topBandVal").textContent = `${v.toFixed(2)}"`;
+    scheduleLayout(true);
+  });
+  $("topBand").addEventListener("input", () => {
+    const v = Math.max(0, parseFloat($("topBand").value) || 0);
+    $("topBandRange").value = Math.min(4, v);
+    $("topBandVal").textContent = `${v.toFixed(2)}"`;
+    scheduleLayout(true);
+  });
+
+  // Shape presets
+  document.querySelectorAll("#shapePresets .pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#shapePresets .pill").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.shape = btn.dataset.shape;
+      const isCircle = state.shape === "circle";
+      $("lblWidthLabel").firstChild.textContent = isCircle ? "Diameter (in)" : "Width (in)";
+      $("lblHeightWrap").classList.toggle("hidden", isCircle);
+      $("lblRadiusWrap").classList.toggle("hidden", state.shape !== "rounded_rect");
+      scheduleLayout(true);
+    });
+  });
+
+  // Split mode tabs
+  document.querySelectorAll("#splitModeTabs .pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.splitMode = btn.dataset.splitMode;
+      syncSplitUI();
+      scheduleLayout(true);
+    });
+  });
+
+  document.querySelectorAll("#splitQuickPresets .pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#splitQuickPresets .pill").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      $("splitRows").value = btn.dataset.r;
+      $("splitCols").value = btn.dataset.c;
+      scheduleLayout(true);
+    });
+  });
+
+  document.querySelectorAll("#boxSizePresets .pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("#boxSizePresets .pill").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      $("boxW").value = btn.dataset.bw;
+      $("boxH").value = btn.dataset.bh;
+      scheduleLayout(true);
+    });
+  });
+
+  $("gutterIn").addEventListener("input", () => {
+    $("gutterInBox").value = $("gutterIn").value;
+    scheduleLayout(true);
+  });
+  $("gutterInBox").addEventListener("input", () => {
+    $("gutterIn").value = $("gutterInBox").value;
+    scheduleLayout(true);
+  });
+  $("trimTicks").addEventListener("change", () => drawSheet());
+
+  // Numeric inputs
+  [
+    "sheetW", "sheetH", "marginLeft", "marginRight", "marginBottom",
+    "labelW", "labelH", "cornerRadius", "bleed", "gap",
+    "splitRows", "splitCols", "boxW", "boxH", "boxClearance",
+    "markLengthMm", "markStrokeMm", "markBufferMm",
+    "scaleX", "scaleY", "offsetXMm", "offsetYMm", "overcutMm",
+  ].forEach((id) => {
+    $(id).addEventListener("input", () => {
+      if (id === "sheetW" || id === "sheetH") {
+        document.querySelectorAll("#paperPresets .pill").forEach((b) => b.classList.remove("active"));
+      }
+      if (id === "boxW" || id === "boxH") {
+        document.querySelectorAll("#boxSizePresets .pill").forEach((b) => b.classList.remove("active"));
+      }
+      if (id === "splitRows" || id === "splitCols") {
+        document.querySelectorAll("#splitQuickPresets .pill").forEach((b) => b.classList.remove("active"));
+      }
+      const resetsSlots = [
+        "sheetW", "sheetH", "labelW", "labelH", "gap", "bleed",
+        "splitRows", "splitCols", "boxW", "boxH", "boxClearance",
+      ].includes(id);
+      scheduleLayout(resetsSlots);
+    });
+  });
+
+  // Canvas interaction: drag on any label to pan its photo; quick click assigns/skips slot
+  const canvas = $("sheetCanvas");
+  let sheetDrag = null;
+  let suppressNextClick = false;
+
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.shiftKey) return;
+    const idx = hitTestSlot(e);
+    if (idx === -1 || !state.layout) return;
+    const slot = state.layout.slots[idx];
+    if (!slot || !slot.enabled || !slot.art_id) return;
+    const tr = getArtTransform(slot.art_id);
+    sheetDrag = {
+      artId: slot.art_id,
+      slot,
+      startX: e.clientX,
+      startY: e.clientY,
+      panX: tr.pan_x,
+      panY: tr.pan_y,
+      moved: false,
+    };
+    canvas.setPointerCapture(e.pointerId);
+  });
+
+  canvas.addEventListener("pointermove", (e) => {
+    if (sheetDrag) {
+      const dx = e.clientX - sheetDrag.startX;
+      const dy = e.clientY - sheetDrag.startY;
+      if (!sheetDrag.moved && Math.hypot(dx, dy) > 4) {
+        sheetDrag.moved = true;
+        suppressNextClick = true;
+      }
+      if (sheetDrag.moved) {
+        const payload = getPayload();
+        const bleedPx = payload.bleed * canvasTransform.pxPerIn;
+        const bw = sheetDrag.slot.w * canvasTransform.pxPerIn + 2 * bleedPx;
+        const bh = sheetDrag.slot.h * canvasTransform.pxPerIn + 2 * bleedPx;
+        const tr = getArtTransform(sheetDrag.artId);
+        if (sheetDrag.slot.rotated) {
+          // Slot rotated 90 deg CCW on canvas: screen +X -> local +Y, screen +Y -> local -X
+          tr.pan_x = sheetDrag.panX - dy / bh;
+          tr.pan_y = sheetDrag.panY + dx / bw;
+        } else {
+          tr.pan_x = sheetDrag.panX + dx / bw;
+          tr.pan_y = sheetDrag.panY + dy / bh;
+        }
+        clampPan(tr);
+        drawSheet();
+        return;
+      }
+    }
+    const idx = hitTestSlot(e);
+    if (idx !== state.hoverSlot) {
+      state.hoverSlot = idx;
+      drawSheet();
+    }
+  });
+
+  canvas.addEventListener("pointerup", () => { sheetDrag = null; });
+  canvas.addEventListener("pointercancel", () => { sheetDrag = null; });
+
+  canvas.addEventListener("mouseleave", () => {
+    if (state.hoverSlot !== -1) {
+      state.hoverSlot = -1;
+      drawSheet();
+    }
+  });
+  canvas.addEventListener("click", (e) => {
+    if (suppressNextClick) {
+      suppressNextClick = false;
+      return;
+    }
+    const idx = hitTestSlot(e);
+    if (idx === -1) return;
+    if (e.shiftKey) {
+      if (state.disabledIndices.has(idx)) state.disabledIndices.delete(idx);
+      else state.disabledIndices.add(idx);
+    } else if (state.activeArtId) {
+      if (state.disabledIndices.has(idx)) state.disabledIndices.delete(idx);
+      state.slotArtMap[String(idx)] = state.activeArtId;
+    } else {
+      if (state.disabledIndices.has(idx)) state.disabledIndices.delete(idx);
+      else state.disabledIndices.add(idx);
+    }
+    scheduleLayout(false);
+  });
+  canvas.addEventListener("contextmenu", (e) => {
+    const idx = hitTestSlot(e);
+    if (idx === -1) return;
+    e.preventDefault();
+    if (state.disabledIndices.has(idx)) state.disabledIndices.delete(idx);
+    else state.disabledIndices.add(idx);
+    scheduleLayout(false);
+  });
+
+  window.addEventListener("resize", () => drawSheet());
+
+  // Library & Save Project
+  $("btnOpenLibrary").addEventListener("click", async () => {
+    await refreshLibraryData();
+    $("libraryDialog").showModal();
+  });
+  $("btnCloseLibrary").addEventListener("click", () => $("libraryDialog").close());
+  $("libSearch").addEventListener("input", () => {
+    state.libSearch = $("libSearch").value;
+    refreshLibraryData();
+  });
+
+  $("btnSaveProject").addEventListener("click", openSaveProjectDialog);
+  $("btnCancelSave").addEventListener("click", () => $("saveProjectDialog").close());
+  $("btnSaveAsNew").addEventListener("click", () => submitSaveProject(true));
+  $("saveProjectForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    submitSaveProject(false);
+  });
+
+  // Status & Direct Print
+  $("printerStatusBtn").addEventListener("click", () => {
+    if (!$("printerIp").value.trim()) {
+      $("stepDevices").open = true;
+      $("stepDevices").scrollIntoView({ behavior: "smooth", block: "center" });
+    } else {
+      checkPrinterStatus();
+    }
+  });
+  $("romeoStatusBtn").addEventListener("click", () => {
+    if (!$("romeoIp").value.trim()) {
+      $("stepDevices").open = true;
+      $("stepDevices").scrollIntoView({ behavior: "smooth", block: "center" });
+    } else {
+      checkRomeoStatus();
+    }
+  });
+
+  $("btnPrintOpen").addEventListener("click", () => openPrintDialog(null));
+  $("btnCancelPrint").addEventListener("click", () => $("printDialog").close());
+  $("printForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    executeDirectPrint();
+  });
+
+  $("btnPrintDownloadPdf").addEventListener("click", () => {
+    if (state.pendingPrintProject) {
+      window.location.href = `/api/projects/${state.pendingPrintProject.id}/pdf`;
+    } else {
+      const p = getPayload();
+      downloadFromEndpoint("/api/export/pdf", p, `${p.job_name}_PRINT.pdf`);
+    }
+  });
+
+  $("btnPrintBrowser").addEventListener("click", async () => {
+    let res;
+    if (state.pendingPrintProject) {
+      res = await fetch(`/api/projects/${state.pendingPrintProject.id}/pdf`);
+    } else {
+      res = await fetch("/api/export/pdf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(getPayload()),
+      });
+    }
+    if (!res.ok) {
+      showToast("Could not generate PDF for browser print.");
+      return;
+    }
+    const blob = await res.blob();
+    $("printDialog").close();
+    triggerBrowserPrint(blob);
+  });
+
+  // Direct download buttons in Step 6 & Cut modal
+  $("btnDownloadPdf").addEventListener("click", () => {
+    const p = getPayload();
+    downloadFromEndpoint("/api/export/pdf", p, `${p.job_name}_PRINT.pdf`);
+  });
+
+  $("btnDownloadPlt").addEventListener("click", () => {
+    const p = getPayload();
+    downloadFromEndpoint("/api/export/plt", p, `${p.job_name}_CUT.plt`);
+  });
+
+  $("btnCutDialogPlt").addEventListener("click", () => {
+    $("confirmCutDialog").close();
+    const p = getPayload();
+    downloadFromEndpoint("/api/export/plt", p, `${p.job_name}_CUT.plt`);
+  });
+
+  $("btnCutRomeo").addEventListener("click", () => {
+    const p = getPayload();
+    if (!state.layout || state.layout.active_count === 0) {
+      showToast("No active labels to cut.");
+      return;
+    }
+    const m = state.layout.marks;
+    openCutConfirm(
+      "Send Cut Job to Siser Romeo?",
+      `Target: ${p.romeo_ip}:${p.romeo_port} · ${state.layout.active_count} label(s) · Reg Box ${m.width_in.toFixed(3)}" × ${m.height_in.toFixed(3)}" (TB26,${m.tb26_h},${m.tb26_w})`,
+      async () => {
+        showToast("Streaming cut job to Siser Romeo…");
+        const res = await fetch("/api/romeo/cut", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(p),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(`Cut failed: ${data.detail || "Connection error"}`, 5000);
+        } else {
+          showToast(`Sent ${data.bytes_sent} bytes to Romeo (${data.elapsed_s}s) — scanning marks!`, 5000);
+        }
+      }
+    );
+  });
+
+  $("confirmCutDialog").addEventListener("close", async () => {
+    if ($("confirmCutDialog").returnValue === "confirm" && state.pendingCutAction) {
+      const fn = state.pendingCutAction;
+      state.pendingCutAction = null;
+      await fn();
+    } else {
+      state.pendingCutAction = null;
+    }
+  });
+
+  // Save defaults & Calibration
+  $("btnSaveSettings").addEventListener("click", async () => {
+    const p = getPayload();
+    const res = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        machine_model: state.machineModel,
+        romeo_ip: p.romeo_ip,
+        romeo_port: p.romeo_port,
+        printer_ip: p.printer_ip,
+        printer_port: p.printer_port,
+        printer_media_source: p.printer_media_source,
+        printer_media_type: p.printer_media_type,
+        printer_quality: p.printer_quality,
+        top_band: p.top_band,
+        margin_left: p.margin_left,
+        margin_right: p.margin_right,
+        margin_bottom: p.margin_bottom,
+        mark_buffer_mm: p.mark_buffer_mm,
+        mark_length_mm: p.mark_length_mm,
+        mark_stroke_mm: p.mark_stroke_mm,
+        scale_x: p.scale_x,
+        scale_y: p.scale_y,
+        offset_x_mm: p.offset_x_mm,
+        offset_y_mm: p.offset_y_mm,
+        overcut_mm: p.overcut_mm,
+      }),
+    });
+    if (res.ok) {
+      showToast("Saved defaults to server");
+      checkPrinterStatus();
+      checkRomeoStatus();
+    }
+  });
+
+  $("btnCalPdf").addEventListener("click", () => {
+    downloadFromEndpoint("/api/calibration/pdf", getPayload(), "romeo_calibration_PRINT.pdf");
+  });
+
+  $("btnCalCut").addEventListener("click", () => {
+    const p = getPayload();
+    openCutConfirm(
+      "Cut Calibration Test Sheet on Romeo?",
+      `Target: ${p.romeo_ip}:${p.romeo_port} · Sheet ${p.sheet_w}" × ${p.sheet_h}" · 3 target circles`,
+      async () => {
+        showToast("Sending calibration cut to Romeo…");
+        const res = await fetch("/api/calibration/cut", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(p),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) showToast(`Error: ${data.detail || "Failed"}`, 5000);
+        else showToast(`Calibration cut sent (${data.bytes_sent} bytes)`, 4000);
+      }
+    );
+  });
+
+  // Raw PLT utility
+  async function handleRawPlt(downloadOnly) {
+    const file = $("rawPltFile").files?.[0];
+    if (!file) {
+      showToast("Pick a .plt file first.");
+      return;
+    }
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("ip", $("romeoIp").value.trim());
+    fd.append("port", $("romeoPort").value.trim());
+    fd.append("delta_w_in", $("rawDeltaW").value || "0");
+    fd.append("delta_h_in", $("rawDeltaH").value || "0");
+    fd.append("download_only", downloadOnly ? "true" : "false");
+
+    if (downloadOnly) {
+      const res = await fetch("/api/romeo/send-raw-plt", { method: "POST", body: fd });
+      if (!res.ok) {
+        const e = await res.json().catch(() => ({ detail: "Failed" }));
+        showToast(`Error: ${e.detail}`);
+        return;
+      }
+      const blob = await res.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = file.name.replace(/\.plt$/i, "") + "_adjusted.plt";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showToast("Downloaded adjusted .plt");
+      return;
+    }
+
+    openCutConfirm(
+      "Send Raw .PLT to Siser Romeo?",
+      `File: ${file.name} · Target: ${$("romeoIp").value.trim()}:${$("romeoPort").value.trim()} · ΔW=${$("rawDeltaW").value}" ΔH=${$("rawDeltaH").value}"`,
+      async () => {
+        const res = await fetch("/api/romeo/send-raw-plt", { method: "POST", body: fd });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) showToast(`Error: ${data.detail || "Failed"}`, 5000);
+        else showToast(`Sent ${data.bytes_sent} bytes to Romeo (${data.elapsed_s}s)`, 5000);
+      }
+    );
+  }
+
+  $("btnRawDownload").addEventListener("click", () => handleRawPlt(true));
+  $("btnRawSend").addEventListener("click", () => handleRawPlt(false));
+}
+
+bindEvents();
+loadInitialState();

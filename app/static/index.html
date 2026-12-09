@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const s = localStorage.getItem("color-scheme");
+      if (s === "light" || s === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = s;
+      }
+      const p = localStorage.getItem("romeo-palette");
+      if (p) document.documentElement.dataset.palette = p;
+    } catch {}
+  </script>
+  <title>PXL Print &amp; Cut</title>
+  <link rel="stylesheet" href="/static/styles.css?v=6">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">PXL</div>
+      <div>
+        <h1>PXL Print &amp; Cut</h1>
+        <p class="subtitle">Direct LAN Print &middot; Direct Siser Romeo &amp; Juliet Wi-Fi Cut</p>
+      </div>
+    </div>
+
+    <div class="topbar-devices">
+      <button type="button" id="printerStatusBtn" class="status-pill" title="Click to re-check Epson printer connection">
+        <span class="status-dot" id="printerStatusDot"></span>
+        <span id="printerStatusText">Printer…</span>
+      </button>
+      <button type="button" id="romeoStatusBtn" class="status-pill" title="Click to re-check Siser Romeo connection">
+        <span class="status-dot" id="romeoStatusDot"></span>
+        <span id="romeoStatusText">Romeo…</span>
+      </button>
+    </div>
+
+    <div class="topbar-actions">
+      <button type="button" id="btnTheme" class="btn btn-ghost btn-sm" title="Switch Light/Dark mode and color theme">Theme</button>
+      <button type="button" id="btnOpenLibrary" class="btn btn-secondary btn-sm">Library (<span id="libCount">0</span>)</button>
+      <button type="button" id="btnSaveProject" class="btn btn-secondary btn-sm">Save</button>
+      <span class="divider" aria-hidden="true"></span>
+      <input type="text" id="jobName" class="job-name-input" value="labels" aria-label="Job name" placeholder="Job name">
+      <button type="button" id="btnPrintOpen" class="btn btn-print">Print Sheet</button>
+      <button type="button" id="btnCutRomeo" class="btn btn-primary">Cut on Romeo</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="sidebar">
+      <!-- STEP 1: ARTWORK -->
+      <section class="panel step-panel step-artwork">
+        <div class="panel-header">
+          <div class="step-title">
+            <span class="step-num">1</span>
+            <div>
+              <h2>Artwork</h2>
+              <span class="step-desc">Upload PNG, JPG, WebP, PDF, or .AI</span>
+            </div>
+          </div>
+          <span class="hint-tag">Multi-file</span>
+        </div>
+
+        <label class="dropzone" id="dropzone" for="fileInput">
+          <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,.pdf,.ai" multiple>
+          <span class="dropzone-title">Drop artwork here or click to browse</span>
+          <span class="dropzone-sub">Upload multiple images to mix designs on one sheet</span>
+        </label>
+
+        <div id="artTray" class="art-tray" aria-label="Uploaded artworks"></div>
+
+        <div id="artControls" class="art-controls hidden">
+          <div class="crop-row">
+            <canvas id="cropCanvas" class="crop-canvas" width="132" height="132" title="Drag to pan focus · Scroll to zoom"></canvas>
+            <div class="crop-side">
+              <div class="crop-hint"><strong>Drag photo to frame</strong><br>Works here or right on any label on the sheet.</div>
+              <div class="field-row">
+                <label>Fit
+                  <select id="artFit">
+                    <option value="cover">Cover</option>
+                    <option value="contain">Contain</option>
+                  </select>
+                </label>
+                <label>Rotate
+                  <select id="artRotation">
+                    <option value="0">0°</option>
+                    <option value="90">90°</option>
+                    <option value="180">180°</option>
+                    <option value="270">270°</option>
+                  </select>
+                </label>
+              </div>
+              <button type="button" id="btnCenterPan" class="btn btn-ghost btn-xs">Center Focus</button>
+            </div>
+          </div>
+          <label class="range-label">
+            <span>Zoom <strong id="artZoomVal">100%</strong></span>
+            <input type="range" id="artZoom" min="70" max="250" step="1" value="100">
+          </label>
+          <div class="btn-row">
+            <button type="button" id="btnApplyAll" class="btn btn-ghost btn-sm">Fill All Slots</button>
+            <button type="button" id="btnEnableAll" class="btn btn-ghost btn-sm">Reset Skipped</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- STEP 2: PAPER & MATLESS ZONE -->
+      <section class="panel step-panel step-paper">
+        <div class="panel-header">
+          <div class="step-title">
+            <span class="step-num">2</span>
+            <div>
+              <h2>Paper &amp; Matless Zone</h2>
+              <span class="step-desc">Sheet size, roller grip band &amp; edges</span>
+            </div>
+          </div>
+          <button type="button" id="btnFlipPaper" class="btn btn-ghost btn-xs" title="Swap width and height">Flip W↔H</button>
+        </div>
+
+        <div class="pill-group" id="paperPresets" role="group" aria-label="Paper size presets">
+          <button type="button" class="pill" data-w="11" data-h="8.5">11" × 8.5"</button>
+          <button type="button" class="pill" data-w="11" data-h="17">11" × 17"</button>
+          <button type="button" class="pill active" data-w="13" data-h="19">13" × 19"</button>
+        </div>
+
+        <div class="field-row">
+          <label>Width (in)
+            <input type="number" id="sheetW" value="13" step="0.25" min="3" max="24">
+          </label>
+          <label>Height (in)
+            <input type="number" id="sheetH" value="19" step="0.25" min="3" max="36">
+          </label>
+        </div>
+
+        <label class="range-label">
+          <span>Top Non-Print Roller Band <strong id="topBandVal">1.50"</strong></span>
+          <div class="range-pair">
+            <input type="range" id="topBandRange" min="0" max="4" step="0.05" value="1.5">
+            <input type="number" id="topBand" value="1.5" step="0.05" min="0" max="6" class="num-mini">
+          </div>
+        </label>
+
+        <div class="field-row three-col">
+          <label>Left (in)
+            <input type="number" id="marginLeft" value="0.15" step="0.05" min="0.05" max="2">
+          </label>
+          <label>Right (in)
+            <input type="number" id="marginRight" value="0.15" step="0.05" min="0.05" max="2">
+          </label>
+          <label>Bottom (in)
+            <input type="number" id="marginBottom" value="0.15" step="0.05" min="0.05" max="2">
+          </label>
+        </div>
+
+        <div id="marginWarn" class="margin-warn hidden"></div>
+      </section>
+
+      <!-- STEP 3: LABEL SHAPE & PACKING -->
+      <section class="panel step-panel step-shape">
+        <div class="panel-header">
+          <div class="step-title">
+            <span class="step-num">3</span>
+            <div>
+              <h2>Label Shape &amp; Packing</h2>
+              <span class="step-desc">Cut contour size, bleed &amp; max yield</span>
+            </div>
+          </div>
+          <span class="yield-badge" id="yieldBadge">0 labels</span>
+        </div>
+
+        <div class="pill-group" id="shapePresets" role="group" aria-label="Label shape">
+          <button type="button" class="pill active" data-shape="circle">Circle</button>
+          <button type="button" class="pill" data-shape="oval">Oval</button>
+          <button type="button" class="pill" data-shape="rect">Rect</button>
+          <button type="button" class="pill" data-shape="rounded_rect">Rounded</button>
+        </div>
+
+        <div class="field-row">
+          <label id="lblWidthLabel">Diameter (in)
+            <input type="number" id="labelW" value="3.1" step="0.05" min="0.5" max="20">
+          </label>
+          <label id="lblHeightWrap" class="hidden">Height (in)
+            <input type="number" id="labelH" value="2.0" step="0.05" min="0.5" max="20">
+          </label>
+          <label id="lblRadiusWrap" class="hidden">Radius (in)
+            <input type="number" id="cornerRadius" value="0.25" step="0.05" min="0" max="3">
+          </label>
+        </div>
+
+        <div class="field-row">
+          <label>Bleed (in)
+            <input type="number" id="bleed" value="0" step="0.0125" min="0" max="0.25">
+          </label>
+          <label>Cut Gap (in)
+            <input type="number" id="gap" value="0.06" step="0.01" min="0" max="1">
+          </label>
+        </div>
+
+        <div class="pack-block">
+          <span class="field-caption">Packing Strategy</span>
+          <div class="pill-group wrap" id="packModes">
+            <button type="button" class="pill active" data-mode="auto">Auto (Max)</button>
+          </div>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="showCutLinesPdf">
+          <span>Draw cyan cut lines on printed sheet (proofing only)</span>
+        </label>
+      </section>
+
+      <!-- STEP 4: SHIPPING SPLIT & TRIMMING -->
+      <section class="panel step-panel step-split">
+        <div class="panel-header">
+          <div class="step-title">
+            <span class="step-num">4</span>
+            <div>
+              <h2>Shipping Split &amp; Trimming</h2>
+              <span class="step-desc">Slice sheets cleanly for shipping boxes</span>
+            </div>
+          </div>
+          <span class="hint-tag" id="splitBadge">Full sheet</span>
+        </div>
+
+        <div class="pill-group" id="splitModeTabs" role="group" aria-label="Sheet split mode">
+          <button type="button" class="pill active" data-split-mode="none">No Split</button>
+          <button type="button" class="pill" data-split-mode="manual">Split Sheet</button>
+          <button type="button" class="pill" data-split-mode="box">Target Box</button>
+        </div>
+
+        <div id="splitManualBox" class="sub-block hidden">
+          <div class="pill-group wrap" id="splitQuickPresets">
+            <button type="button" class="pill active" data-r="2" data-c="1">2 Halves (H)</button>
+            <button type="button" class="pill" data-r="1" data-c="2">2 Halves (V)</button>
+            <button type="button" class="pill" data-r="2" data-c="2">4 Quarters</button>
+            <button type="button" class="pill" data-r="3" data-c="1">3 Strips (H)</button>
+          </div>
+          <div class="field-row three-col">
+            <label>Horiz Pcs
+              <input type="number" id="splitRows" value="2" step="1" min="1" max="5">
+            </label>
+            <label>Vert Pcs
+              <input type="number" id="splitCols" value="1" step="1" min="1" max="5">
+            </label>
+            <label>Gutter (in)
+              <input type="number" id="gutterIn" value="0.25" step="0.05" min="0" max="1.5">
+            </label>
+          </div>
+        </div>
+
+        <div id="splitBoxTarget" class="sub-block hidden">
+          <div class="pill-group wrap" id="boxSizePresets">
+            <button type="button" class="pill active" data-bw="14" data-bh="10">14"×10"</button>
+            <button type="button" class="pill" data-bw="13" data-bh="10">13"×10"</button>
+            <button type="button" class="pill" data-bw="12" data-bh="9">12"×9"</button>
+            <button type="button" class="pill" data-bw="11" data-bh="8.5">11"×8.5"</button>
+            <button type="button" class="pill" data-bw="9" data-bh="7">9"×7"</button>
+          </div>
+          <div class="field-row three-col">
+            <label>Box W (in)
+              <input type="number" id="boxW" value="14" step="0.25" min="3" max="30">
+            </label>
+            <label>Box H (in)
+              <input type="number" id="boxH" value="10" step="0.25" min="3" max="30">
+            </label>
+            <label>Clearance
+              <input type="number" id="boxClearance" value="0.25" step="0.05" min="0" max="1.5">
+            </label>
+          </div>
+          <div class="field-row">
+            <label>Trimmer Gutter (in)
+              <input type="number" id="gutterInBox" value="0.25" step="0.05" min="0" max="1.5">
+            </label>
+          </div>
+        </div>
+
+        <div id="splitCommonOpts" class="sub-block hidden">
+          <label class="checkbox-row">
+            <input type="checkbox" id="trimTicks" checked>
+            <span>Print faint edge trim ticks on sheet</span>
+          </label>
+          <div id="splitSummary" class="split-summary"></div>
+        </div>
+      </section>
+
+      <!-- STEP 5: DEVICES & CALIBRATION -->
+      <details id="stepDevices" class="panel step-panel step-devices collapsible">
+        <summary>
+          <span class="step-title">
+            <span class="step-num">5</span>
+            <span>
+              <strong>Devices, Marks &amp; Calibration</strong>
+              <span class="step-desc">Scan LAN, Juliet/Romeo model, L-marks &amp; offsets</span>
+            </span>
+          </span>
+        </summary>
+        <div class="collapsible-body">
+          <div class="pack-block">
+            <span class="field-caption">Cutter Model</span>
+            <div class="pill-group" id="machinePresets" role="group" aria-label="Siser cutter model">
+              <button type="button" class="pill active" data-machine="romeo">Siser Romeo (24")</button>
+              <button type="button" class="pill" data-machine="juliet">Siser Juliet (12")</button>
+            </div>
+          </div>
+
+          <div class="discover-box">
+            <div class="btn-row">
+              <button type="button" id="btnScanLan" class="btn btn-secondary btn-sm">Scan LAN for Printer &amp; Cutter</button>
+            </div>
+            <div id="discoverResults" class="discover-results hidden"></div>
+          </div>
+
+          <div class="field-row">
+            <label>Printer IP (IPP / AirPrint)
+              <input type="text" id="printerIp" value="" placeholder="e.g. 192.168.1.50">
+            </label>
+            <label>IPP Port
+              <input type="number" id="printerPort" value="631" min="1" max="65535">
+            </label>
+          </div>
+
+          <div class="field-row">
+            <label>Siser Cutter IP
+              <input type="text" id="romeoIp" value="" placeholder="e.g. 192.168.1.175">
+            </label>
+            <label>TCP Port
+              <input type="number" id="romeoPort" value="8080" min="1" max="65535">
+            </label>
+          </div>
+
+          <div class="field-row three-col">
+            <label>L-Arm (mm)
+              <input type="number" id="markLengthMm" value="7" step="0.5" min="4" max="15">
+            </label>
+            <label>Stroke (mm)
+              <input type="number" id="markStrokeMm" value="1" step="0.1" min="0.4" max="2.5">
+            </label>
+            <label>Buffer (mm)
+              <input type="number" id="markBufferMm" value="0.5" step="0.5" min="0" max="15">
+            </label>
+          </div>
+
+          <div class="field-row">
+            <label>Scale X (%)
+              <input type="number" id="scaleX" value="100" step="0.1" min="85" max="115">
+            </label>
+            <label>Scale Y (%)
+              <input type="number" id="scaleY" value="100" step="0.1" min="85" max="115">
+            </label>
+          </div>
+
+          <div class="field-row three-col">
+            <label>Off X (mm)
+              <input type="number" id="offsetXMm" value="0" step="0.1" min="-10" max="10">
+            </label>
+            <label>Off Y (mm)
+              <input type="number" id="offsetYMm" value="0" step="0.1" min="-10" max="10">
+            </label>
+            <label>Overcut (mm)
+              <input type="number" id="overcutMm" value="0.5" step="0.1" min="0" max="2">
+            </label>
+          </div>
+
+          <div class="btn-row">
+            <button type="button" id="btnSaveSettings" class="btn btn-secondary btn-sm">Save Defaults</button>
+            <button type="button" id="btnCalPdf" class="btn btn-ghost btn-sm">Test Sheet PDF</button>
+            <button type="button" id="btnCalCut" class="btn btn-ghost btn-sm">Cut Test Sheet</button>
+          </div>
+        </div>
+      </details>
+
+      <!-- STEP 6: RAW PLT UTILITY -->
+      <details class="panel step-panel step-tools collapsible">
+        <summary>
+          <span class="step-title">
+            <span class="step-num">6</span>
+            <span>
+              <strong>Raw .PLT &amp; File Downloads</strong>
+              <span class="step-desc">Direct downloads or adjust legacy Leonardo .plt</span>
+            </span>
+          </span>
+        </summary>
+        <div class="collapsible-body">
+          <div class="btn-row">
+            <button type="button" id="btnDownloadPdf" class="btn btn-secondary btn-sm">Download PRINT.pdf</button>
+            <button type="button" id="btnDownloadPlt" class="btn btn-secondary btn-sm">Download CUT.plt</button>
+          </div>
+          <hr class="sep">
+          <p class="helper-text">Send an existing Leonardo .plt over Wi-Fi, or apply a width/height delta (e.g. -0.375") for already-printed sheets.</p>
+          <input type="file" id="rawPltFile" accept=".plt">
+          <div class="field-row">
+            <label>Δ Width (in)
+              <input type="number" id="rawDeltaW" value="0" step="0.0625" min="-2" max="2">
+            </label>
+            <label>Δ Height (in)
+              <input type="number" id="rawDeltaH" value="0" step="0.0625" min="-2" max="2">
+            </label>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btnRawDownload" class="btn btn-secondary btn-sm">Download Adjusted</button>
+            <button type="button" id="btnRawSend" class="btn btn-primary btn-sm">Send to Romeo</button>
+          </div>
+        </div>
+      </details>
+    </aside>
+
+    <section class="canvas-stage">
+      <div class="canvas-toolbar">
+        <div class="canvas-meta" id="canvasMeta">Loading sheet layout…</div>
+        <div class="canvas-legend" aria-label="Canvas color legend">
+          <span class="legend-item"><i class="swatch sw-paper"></i>Roller Band</span>
+          <span class="legend-item"><i class="swatch sw-shape"></i>Cut Line</span>
+          <span class="legend-item"><i class="swatch sw-split"></i>Trim Split</span>
+          <span class="legend-item"><i class="swatch sw-marks"></i>7mm L-Marks</span>
+        </div>
+      </div>
+
+      <div class="canvas-wrap" id="canvasWrap">
+        <canvas id="sheetCanvas"></canvas>
+      </div>
+
+      <div class="canvas-footer">
+        Drag on a label to pan/frame photo &middot; Click slot to assign active artwork &middot; Shift+Click or Right-click to skip
+      </div>
+    </section>
+  </main>
+
+  <!-- Direct Print Dialog -->
+  <dialog id="printDialog" class="modal">
+    <form id="printForm">
+      <h3 id="printModalTitle">Print Sheet</h3>
+      <p id="printModalSub" class="modal-body">Sends an exact 1:1 360 DPI PWG Raster (bordered 3 mm margins, zero scaling) straight to your Epson ET-8550 over LAN.</p>
+
+      <div class="modal-fields">
+        <div class="field-row">
+          <label>Paper Tray
+            <select id="printMediaSource">
+              <option value="rear" selected>Rear Tray</option>
+              <option value="auto">Auto Select</option>
+              <option value="main">Main Cassette</option>
+              <option value="photo">Photo Tray</option>
+              <option value="manual">Rear Manual Slot</option>
+            </select>
+          </label>
+          <label>Media Type
+            <select id="printMediaType">
+              <option value="photographic-glossy" selected>Photo Glossy Paper</option>
+              <option value="photographic-matte">Photo Matte / Presentation</option>
+              <option value="photographic-semi-gloss">Semi-Gloss Photo</option>
+              <option value="photographic-high-gloss">Ultra Premium Glossy</option>
+              <option value="com.epson-luster">Epson Luster</option>
+              <option value="stationery-coated">Coated / Matte Vinyl</option>
+              <option value="stationery">Plain Paper</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="field-row">
+          <label>Print Quality
+            <select id="printQuality">
+              <option value="4" selected>Normal (Fast, 360 DPI)</option>
+              <option value="5">High Quality</option>
+            </select>
+          </label>
+          <label>Copies
+            <input type="number" id="printCopies" value="1" min="1" max="50">
+          </label>
+        </div>
+      </div>
+
+      <div class="modal-actions space-between">
+        <div class="btn-row">
+          <button type="button" id="btnPrintDownloadPdf" class="btn btn-ghost btn-sm">Download PDF</button>
+          <button type="button" id="btnPrintBrowser" class="btn btn-ghost btn-sm">Browser Print</button>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btnCancelPrint" class="btn btn-secondary">Cancel</button>
+          <button type="submit" id="btnPrintDirect" class="btn btn-print">Print to ET-8550</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Confirm Cut Dialog -->
+  <dialog id="confirmCutDialog" class="modal">
+    <form method="dialog">
+      <h3 id="confirmCutTitle">Send Cut Job to Siser Romeo?</h3>
+      <p id="confirmCutDetails" class="modal-body"></p>
+      <div class="modal-checklist">
+        <p><strong>Before starting:</strong></p>
+        <ul>
+          <li>Sheet loaded straight (matless top band toward rear rollers)</li>
+          <li>Blade positioned over <strong>bottom-left L-mark (Corner 1, ▲)</strong></li>
+          <li>Force &amp; speed set on Romeo touchscreen</li>
+        </ul>
+      </div>
+      <div class="modal-actions space-between">
+        <button type="button" id="btnCutDialogPlt" class="btn btn-ghost btn-sm">Download .PLT instead</button>
+        <div class="btn-row">
+          <button type="submit" value="cancel" class="btn btn-secondary">Cancel</button>
+          <button type="submit" value="confirm" class="btn btn-primary" id="btnConfirmCut">Start Cut Now</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Theme Picker Dialog -->
+  <dialog id="themeDialog" class="modal">
+    <div class="lib-header">
+      <div>
+        <h3>Appearance &amp; Theme</h3>
+        <p class="subtitle">Choose light/dark mode and studio accent palette</p>
+      </div>
+      <button type="button" id="btnCloseTheme" class="btn btn-ghost btn-sm">Done</button>
+    </div>
+
+    <div class="modal-fields">
+      <div class="pack-block">
+        <span class="field-caption">Color Scheme</span>
+        <div class="pill-group" id="schemePicker" role="group" aria-label="Color scheme">
+          <button type="button" class="pill" data-scheme="system" id="btnSchemeSystem">System</button>
+          <button type="button" class="pill" data-scheme="light">Light</button>
+          <button type="button" class="pill" data-scheme="dark">Dark</button>
+        </div>
+      </div>
+
+      <div class="pack-block">
+        <span class="field-caption">Color Theme</span>
+        <div class="palette-grid" id="palettePicker" role="group" aria-label="Color palette">
+          <button type="button" class="palette-card" data-palette="cobalt">
+            <span class="palette-dot" style="background:#2563eb"></span>
+            <span>Cobalt Studio</span>
+          </button>
+          <button type="button" class="palette-card" data-palette="emerald">
+            <span class="palette-dot" style="background:#059669"></span>
+            <span>Workshop Green</span>
+          </button>
+          <button type="button" class="palette-card" data-palette="sunset">
+            <span class="palette-dot" style="background:#ea580c"></span>
+            <span>Sunset Orange</span>
+          </button>
+          <button type="button" class="palette-card" data-palette="violet">
+            <span class="palette-dot" style="background:#7c3aed"></span>
+            <span>Electric Violet</span>
+          </button>
+          <button type="button" class="palette-card" data-palette="mono">
+            <span class="palette-dot" style="background:#475569"></span>
+            <span>Graphite Mono</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Save Project Dialog -->
+  <dialog id="saveProjectDialog" class="modal">
+    <form id="saveProjectForm">
+      <h3 id="saveModalTitle">Save Project to Library</h3>
+      <div class="modal-fields">
+        <label>Project Name
+          <input type="text" id="projName" required placeholder="e.g. Renegade 3.1in Half-Split">
+        </label>
+        <label>Folder
+          <input type="text" id="projFolder" list="folderDatalist" value="General" placeholder="e.g. Havoc, Zephyr, Renegade">
+          <datalist id="folderDatalist"></datalist>
+        </label>
+        <label>Tags (comma-separated)
+          <input type="text" id="projTags" placeholder="e.g. 3.1in, circle, 13x19, 14x10-box">
+        </label>
+        <label>Notes (optional)
+          <input type="text" id="projNotes" placeholder="Paper type, force/speed notes, etc.">
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="btnCancelSave" class="btn btn-secondary">Cancel</button>
+        <button type="button" id="btnSaveAsNew" class="btn btn-secondary hidden">Save as New</button>
+        <button type="submit" id="btnSubmitSave" class="btn btn-primary">Save Project</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Project Library Dialog -->
+  <dialog id="libraryDialog" class="modal modal-wide">
+    <div class="lib-header">
+      <div>
+        <h3>Project Library</h3>
+        <p class="subtitle">Saved jobs with folders &amp; tags &mdash; load, print, or cut in one click</p>
+      </div>
+      <button type="button" id="btnCloseLibrary" class="btn btn-ghost btn-sm">Close</button>
+    </div>
+
+    <div class="lib-filters">
+      <input type="text" id="libSearch" placeholder="Search projects, folders, tags, notes…">
+      <div id="libFolders" class="pill-group wrap" aria-label="Folder filter"></div>
+      <div id="libTags" class="tag-filter-row" aria-label="Tag filter"></div>
+    </div>
+
+    <div id="libList" class="lib-list"></div>
+  </dialog>
+
+  <iframe id="browserPrintFrame" class="hidden" title="Browser Print Frame"></iframe>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js?v=6"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+services:
+  pxl-print-cut:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/gbecker89/pxl-print-cut:latest
+    container_name: pxl-print-cut
+    restart: unless-stopped
+    mem_limit: 512m
+    ports:
+      - "8120:8000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - ROMEO_DEFAULT_IP=${ROMEO_DEFAULT_IP:-}
+      - ROMEO_DEFAULT_PORT=${ROMEO_DEFAULT_PORT:-8080}
+      - PRINTER_DEFAULT_IP=${PRINTER_DEFAULT_IP:-}
+      - PRINTER_DEFAULT_PORT=${PRINTER_DEFAULT_PORT:-631}
+      - LAN_SUBNET=${LAN_SUBNET:-}
+    security_opt:
+      - no-new-privileges:true

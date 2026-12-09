@@ -1,0 +1,8 @@
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+python-multipart==0.0.20
+reportlab==4.2.5
+Pillow==11.0.0
+PyMuPDF==1.25.1
+pydantic==2.10.3
+zeroconf==0.136.2
