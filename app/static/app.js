@@ -20,6 +20,9 @@ const state = {
   libTag: null,
   libSearch: "",
   libFoldersList: [],
+  // Update state
+  updateInfo: null,
+  updatePollTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -1340,6 +1343,114 @@ async function submitSaveProject(saveAsNew = false) {
   showToast(`Saved "${saved.name}" to ${saved.folder}`);
 }
 
+// --- Auto-Update Checker & Installer ---
+
+async function checkForAppUpdate(silent = true) {
+  try {
+    const res = await fetch("/api/update/check");
+    if (!res.ok) return null;
+    const info = await res.json();
+    state.updateInfo = info;
+    if (info.current_version) {
+      $("aboutVersionText").textContent = `PXL Print & Cut v${info.current_version}`;
+    }
+    const pill = $("btnUpdatePill");
+    if (info.ok && info.update_available) {
+      pill.textContent = `Update v${info.latest_version}`;
+      pill.classList.remove("hidden");
+    } else {
+      pill.classList.add("hidden");
+      if (!silent) {
+        if (info.ok) showToast(`You're up to date (v${info.current_version})`);
+        else showToast(`Update check failed: ${info.error || "Offline"}`);
+      }
+    }
+    return info;
+  } catch (err) {
+    if (!silent) showToast("Could not reach GitHub to check for updates");
+    return null;
+  }
+}
+
+function openUpdateDialog(info) {
+  if (!info) return;
+  $("updateModalTitle").textContent = info.update_available
+    ? `Update Available: v${info.latest_version}`
+    : `PXL Print & Cut v${info.current_version}`;
+  $("updateModalSub").textContent = info.update_available
+    ? `Installed: v${info.current_version} → Latest: v${info.latest_version}`
+    : "You are running the latest release.";
+
+  const notes = $("updateNotes");
+  if (info.release_notes) {
+    notes.textContent = info.release_notes;
+    notes.classList.remove("hidden");
+  } else {
+    notes.classList.add("hidden");
+  }
+
+  $("updateDockerHint").classList.toggle("hidden", !(info.update_available && info.mode === "docker"));
+  $("updateProgressBox").classList.add("hidden");
+
+  const installBtn = $("btnUpdateInstall");
+  if (info.update_available && info.can_auto_install) {
+    installBtn.classList.remove("hidden");
+    installBtn.disabled = false;
+    installBtn.textContent = "Download & Install Update";
+  } else {
+    installBtn.classList.add("hidden");
+  }
+
+  $("updateDialog").showModal();
+}
+
+async function startAutoUpdateInstall() {
+  const btn = $("btnUpdateInstall");
+  btn.disabled = true;
+  btn.textContent = "Updating…";
+  $("updateProgressBox").classList.remove("hidden");
+  $("updateProgressBar").value = 2;
+  $("updateProgressPct").textContent = "2%";
+  $("updateProgressMsg").textContent = "Starting download…";
+
+  try {
+    const res = await fetch("/api/update/install", { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(`Update failed: ${data.detail || "Error"}`, 5000);
+      btn.disabled = false;
+      btn.textContent = "Download & Install Update";
+      return;
+    }
+    clearInterval(state.updatePollTimer);
+    state.updatePollTimer = setInterval(async () => {
+      try {
+        const pr = await fetch("/api/update/progress");
+        if (!pr.ok) return;
+        const st = await pr.json();
+        $("updateProgressBar").value = st.progress || 0;
+        $("updateProgressPct").textContent = `${st.progress || 0}%`;
+        $("updateProgressMsg").textContent = st.message || st.status;
+        if (st.status === "error") {
+          clearInterval(state.updatePollTimer);
+          showToast(`Update error: ${st.error || "Unknown error"}`, 6000);
+          btn.disabled = false;
+          btn.textContent = "Retry Update";
+        } else if (st.status === "restarting") {
+          clearInterval(state.updatePollTimer);
+          btn.textContent = "Restarting…";
+        }
+      } catch {
+        clearInterval(state.updatePollTimer);
+      }
+    }, 350);
+  } catch (err) {
+    showToast(`Update error: ${err}`, 5000);
+    btn.disabled = false;
+    btn.textContent = "Download & Install Update";
+  }
+}
+
 async function loadInitialState() {
   syncThemePickerUI();
   try {
@@ -1395,6 +1506,8 @@ async function loadInitialState() {
   await Promise.all([fetchLayout(), refreshLibraryData()]);
   checkPrinterStatus();
   checkRomeoStatus();
+  // Quiet background check for newer GitHub releases
+  setTimeout(() => checkForAppUpdate(true), 2000);
 }
 
 async function downloadFromEndpoint(url, payload, fallbackFilename) {
@@ -1423,12 +1536,33 @@ function openCutConfirm(title, details, onConfirm) {
 }
 
 function bindEvents() {
-  // Theme picker
+  // Theme picker & updates
   $("btnTheme").addEventListener("click", () => {
     syncThemePickerUI();
     $("themeDialog").showModal();
   });
   $("btnCloseTheme").addEventListener("click", () => $("themeDialog").close());
+  $("btnCheckUpdateManual").addEventListener("click", async () => {
+    const btn = $("btnCheckUpdateManual");
+    btn.disabled = true;
+    btn.textContent = "Checking…";
+    const info = await checkForAppUpdate(false);
+    btn.disabled = false;
+    btn.textContent = "Check for Updates";
+    if (info && info.update_available) {
+      $("themeDialog").close();
+      openUpdateDialog(info);
+    }
+  });
+  $("btnUpdatePill").addEventListener("click", () => openUpdateDialog(state.updateInfo));
+  $("btnCloseUpdate").addEventListener("click", () => $("updateDialog").close());
+  $("btnUpdateCancel").addEventListener("click", () => $("updateDialog").close());
+  $("btnUpdateInstall").addEventListener("click", startAutoUpdateInstall);
+  $("btnUpdateGithub").addEventListener("click", () => {
+    const url = state.updateInfo?.release_url || "https://github.com/gbecker89/pxl-print-cut/releases";
+    if (window.pywebview?.api?.open_url) window.pywebview.api.open_url(url);
+    else window.open(url, "_blank");
+  });
   document.querySelectorAll("#schemePicker .pill").forEach((btn) => {
     btn.addEventListener("click", () => applyTheme(btn.dataset.scheme, getStoredPalette()));
   });

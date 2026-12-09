@@ -39,6 +39,8 @@ from app.printer import (
     probe_printer,
 )
 from app.romeo import probe_romeo, send_plt_to_romeo
+from app.updater import check_for_update, get_update_progress, start_update_install
+from app.version import APP_VERSION
 
 
 def _resolve_data_dir() -> Path:
@@ -73,7 +75,7 @@ DEFAULT_ROMEO_PORT = int(os.environ.get("ROMEO_DEFAULT_PORT", "8080"))
 DEFAULT_PRINTER_IP = os.environ.get("PRINTER_DEFAULT_IP", "").strip()
 DEFAULT_PRINTER_PORT = int(os.environ.get("PRINTER_DEFAULT_PORT", "631"))
 
-app = FastAPI(title="PXL Print & Cut", version="1.0.0")
+app = FastAPI(title="PXL Print & Cut", version=APP_VERSION)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 ARTWORKS: Dict[str, Dict[str, object]] = {}
@@ -285,7 +287,25 @@ def index():
 
 @app.get("/health")
 def health():
-    return {"ok": True}
+    return {"ok": True, "version": APP_VERSION}
+
+
+@app.get("/api/update/check")
+def api_update_check():
+    return check_for_update()
+
+
+@app.post("/api/update/install")
+def api_update_install():
+    try:
+        return start_update_install()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/update/progress")
+def api_update_progress():
+    return get_update_progress()
 
 
 @app.get("/api/settings")

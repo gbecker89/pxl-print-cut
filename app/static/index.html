@@ -15,7 +15,7 @@
     } catch {}
   </script>
   <title>PXL Print &amp; Cut</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6">
+  <link rel="stylesheet" href="/static/styles.css?v=7">
 </head>
 <body>
   <header class="topbar">
@@ -39,7 +39,8 @@
     </div>
 
     <div class="topbar-actions">
-      <button type="button" id="btnTheme" class="btn btn-ghost btn-sm" title="Switch Light/Dark mode and color theme">Theme</button>
+      <button type="button" id="btnUpdatePill" class="btn btn-update btn-sm hidden" title="A newer version of PXL Print &amp; Cut is available">Update Available</button>
+      <button type="button" id="btnTheme" class="btn btn-ghost btn-sm" title="Switch Light/Dark mode, color theme, and check for updates">Theme</button>
       <button type="button" id="btnOpenLibrary" class="btn btn-secondary btn-sm">Library (<span id="libCount">0</span>)</button>
       <button type="button" id="btnSaveProject" class="btn btn-secondary btn-sm">Save</button>
       <span class="divider" aria-hidden="true"></span>
@@ -552,6 +553,46 @@
           </button>
         </div>
       </div>
+
+      <hr class="sep">
+      <div class="update-row">
+        <span class="helper-text" id="aboutVersionText">PXL Print &amp; Cut</span>
+        <button type="button" id="btnCheckUpdateManual" class="btn btn-secondary btn-sm">Check for Updates</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Update Dialog -->
+  <dialog id="updateDialog" class="modal">
+    <div class="lib-header">
+      <div>
+        <h3 id="updateModalTitle">Software Update</h3>
+        <p id="updateModalSub" class="subtitle"></p>
+      </div>
+      <button type="button" id="btnCloseUpdate" class="btn btn-ghost btn-sm">Close</button>
+    </div>
+
+    <div class="modal-fields">
+      <pre id="updateNotes" class="update-notes hidden"></pre>
+      <div id="updateDockerHint" class="modal-checklist hidden">
+        <p><strong>Running in Docker?</strong> Update with:</p>
+        <code>docker compose pull &amp;&amp; docker compose up -d</code>
+      </div>
+      <div id="updateProgressBox" class="update-progress hidden">
+        <div class="range-label">
+          <span id="updateProgressMsg">Downloading…</span>
+          <strong id="updateProgressPct">0%</strong>
+        </div>
+        <progress id="updateProgressBar" max="100" value="0"></progress>
+      </div>
+    </div>
+
+    <div class="modal-actions space-between">
+      <button type="button" id="btnUpdateGithub" class="btn btn-ghost btn-sm">View on GitHub</button>
+      <div class="btn-row">
+        <button type="button" id="btnUpdateCancel" class="btn btn-secondary">Later</button>
+        <button type="button" id="btnUpdateInstall" class="btn btn-primary hidden">Download &amp; Install Update</button>
+      </div>
     </div>
   </dialog>
 
@@ -604,6 +645,6 @@
   <iframe id="browserPrintFrame" class="hidden" title="Browser Print Frame"></iframe>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=6"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 </html>

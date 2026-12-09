@@ -16,7 +16,7 @@ A fast, self-hosted, cross-platform Print & Cut studio for **Siser Romeo (24")**
 - **Shipping Split & Target Box Solver:** Split sheets into clean halves/quarters/strips with an adjustable paper-trimmer gutter (`0.25"` default), or type in an **exact shipping box size** (e.g., `14"×10"`, `12"×9"`) and let the solver maximize yield while drawing optional faint edge trim ticks on the printed sheet.
 - **Drag-to-Frame Artwork:** Upload multiple **PNG, JPG, WebP, PDF, or PDF-compatible `.AI`** files, zoom (`70%–250%`), rotate, and **drag directly** in the crop preview or on any label on the sheet to frame faces/subjects cleanly.
 - **Project Library:** SQLite-backed library with **Folders**, **Tags**, instant search, and 1-click **Load / Print / Cut**.
-- **Color-Coded UI & Themes:** Step colors match the live canvas overlays, with selectable **System / Light / Dark** mode and 5 accent color palettes.
+- **Color-Coded UI, Themes & Auto-Updates:** Step colors match the live canvas overlays, with selectable **System / Light / Dark** mode, 5 accent palettes, and built-in 1-click self-updating on macOS and Windows desktop builds via GitHub Releases.
 
 ---
 

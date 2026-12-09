@@ -704,6 +704,44 @@ input[type="range"] {
   color: var(--print-text);
 }
 
+.btn-update {
+  background: color-mix(in srgb, var(--ok) 18%, var(--surface-2));
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.update-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.update-notes {
+  margin: 0;
+  padding: 0.6rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.78rem;
+  white-space: pre-wrap;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.update-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.update-progress progress {
+  width: 100%;
+  height: 10px;
+}
+
 .btn-secondary {
   background: var(--surface-2);
   border-color: var(--border);

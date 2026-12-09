@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import webbrowser
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -18,6 +19,7 @@ import uvicorn
 import webview
 
 from app.main import app
+from app.updater import register_shutdown_hook
 
 
 def _pick_port(preferred: int = 8120) -> int:
@@ -98,6 +100,13 @@ class DesktopBridge:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def open_url(self, url: str) -> Dict[str, Any]:
+        """Open an external http(s) URL in the user's default web browser."""
+        if url.startswith(("https://", "http://")):
+            webbrowser.open(url)
+            return {"ok": True}
+        return {"ok": False, "error": "Invalid URL"}
+
 
 def main() -> None:
     host = "127.0.0.1"
@@ -123,6 +132,14 @@ def main() -> None:
         background_color="#0e1117",
     )
     bridge.window = win
+
+    def _request_close() -> None:
+        try:
+            win.destroy()
+        except Exception:
+            os._exit(0)
+
+    register_shutdown_hook(_request_close)
 
     try:
         webview.start(debug=False)

@@ -37,8 +37,13 @@ rm -rf build dist
 
 APP_PATH="$ROOT/dist/PXL Print & Cut.app"
 PLIST="$APP_PATH/Contents/Info.plist"
+APP_VER="$("$PYTHON" -c "from app.version import APP_VERSION; print(APP_VERSION)")"
 
-# Add macOS Local Network & Bonjour permissions so IPP printers + Siser cutters work seamlessly
+# Set bundle version and macOS Local Network / Bonjour permissions
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VER" "$PLIST" 2>/dev/null || \
+  /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $APP_VER" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VER" "$PLIST" 2>/dev/null || \
+  /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $APP_VER" "$PLIST"
 /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 'PXL Print & Cut connects to your local Wi-Fi printer and Siser Romeo/Juliet cutter.'" "$PLIST" 2>/dev/null || \
   /usr/libexec/PlistBuddy -c "Set :NSLocalNetworkUsageDescription 'PXL Print & Cut connects to your local Wi-Fi printer and Siser Romeo/Juliet cutter.'" "$PLIST"
 /usr/libexec/PlistBuddy -c "Add :NSBonjourServices array" "$PLIST" 2>/dev/null || true
