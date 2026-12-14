@@ -937,6 +937,12 @@ function openPrintDialog(savedProject = null) {
     $("printModalSub").textContent =
       `Sends an exact 1:1 360 DPI bordered raster (3 mm margins, zero scaling) straight to ${p.printer_ip}:${p.printer_port}.`;
   }
+  if (!state.activePrintToken) {
+    $("printProgressBox").classList.add("hidden");
+    $("printProgressBar").value = 0;
+    $("printProgressPct").textContent = "0%";
+    $("btnCancelPrint").textContent = "Cancel";
+  }
   $("printDialog").showModal();
 }
 
@@ -992,11 +998,77 @@ async function triggerBrowserPrint(pdfBlob, filename = "PXL_PRINT.pdf") {
   };
 }
 
+async function pollPrintJob(token, btn, origLabel) {
+  state.activePrintToken = token;
+  const box = $("printProgressBox");
+  const bar = $("printProgressBar");
+  const msg = $("printProgressMsg");
+  const pct = $("printProgressPct");
+  const cancelBtn = $("btnCancelPrint");
+  box.classList.remove("hidden");
+  cancelBtn.textContent = "Hide (Prints in Background)";
+
+  try {
+    while (state.activePrintToken === token) {
+      const res = await fetch(`/api/printer/job/${encodeURIComponent(token)}`);
+      const job = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(job.detail || "Lost print job status");
+      }
+      const pVal = Number(job.progress || 0);
+      const elapsed = Number(job.elapsed_s || 0);
+      bar.value = pVal;
+      pct.textContent = `${pVal}%`;
+      msg.textContent = elapsed >= 1
+        ? `${job.message || "Streaming…"} (${Math.round(elapsed)}s)`
+        : (job.message || "Preparing…");
+
+      if (job.status === "done") {
+        const r = job.result || {};
+        if ($("printDialog").open) $("printDialog").close();
+        showToast(
+          `Printed full sheet to ET-8550 (Job #${r.job_id ?? "ok"}, ${r.raster_px || "360 DPI"}, ${r.elapsed_s ?? elapsed}s)!`,
+          6000
+        );
+        checkPrinterStatus();
+        return;
+      }
+      if (job.status === "error") {
+        const errText = job.error || job.message || "Printer error";
+        msg.textContent = errText;
+        showToast(`Print failed: ${errText}`, 9000);
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    }
+  } catch (err) {
+    msg.textContent = `Print status error: ${err.message || err}`;
+    showToast(`Print error: ${err.message || err}`, 8000);
+  } finally {
+    if (state.activePrintToken === token) {
+      state.activePrintToken = null;
+    }
+    btn.disabled = false;
+    btn.textContent = origLabel;
+    cancelBtn.textContent = "Cancel";
+  }
+}
+
 async function executeDirectPrint() {
   const btn = $("btnPrintDirect");
+  const box = $("printProgressBox");
+  const bar = $("printProgressBar");
+  const msg = $("printProgressMsg");
+  const pct = $("printProgressPct");
+
   btn.disabled = true;
   const orig = btn.textContent;
-  btn.textContent = "Sending to Printer…";
+  btn.textContent = "Printing…";
+  box.classList.remove("hidden");
+  bar.value = 3;
+  pct.textContent = "3%";
+  msg.textContent = "Preparing print sheet…";
+
   try {
     const p = getPayload();
     let res;
@@ -1021,16 +1093,27 @@ async function executeDirectPrint() {
     }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      showToast(`Print failed: ${data.detail || "Printer error"}`, 6000);
-    } else {
-      $("printDialog").close();
-      showToast(
-        `Sent to ET-8550 (Job #${data.job_id ?? "ok"}, ${data.raster_px}, ${data.elapsed_s}s)!`,
-        5000
-      );
-      checkPrinterStatus();
+      msg.textContent = data.detail || "Printer error";
+      showToast(`Print failed: ${data.detail || "Printer error"}`, 7000);
+      btn.disabled = false;
+      btn.textContent = orig;
+      return;
     }
-  } finally {
+    if (data.job_token) {
+      await pollPrintJob(data.job_token, btn, orig);
+      return;
+    }
+    $("printDialog").close();
+    showToast(
+      `Sent to ET-8550 (Job #${data.job_id ?? "ok"}, ${data.raster_px}, ${data.elapsed_s}s)!`,
+      5000
+    );
+    checkPrinterStatus();
+    btn.disabled = false;
+    btn.textContent = orig;
+  } catch (err) {
+    msg.textContent = `Print failed: ${err.message || err}`;
+    showToast(`Print failed: ${err.message || err}`, 7000);
     btn.disabled = false;
     btn.textContent = orig;
   }

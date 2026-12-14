@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import platform
 import re
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -78,7 +81,11 @@ DEFAULT_PRINTER_PORT = int(os.environ.get("PRINTER_DEFAULT_PORT", "631"))
 app = FastAPI(title="PXL Print & Cut", version=APP_VERSION)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+logger = logging.getLogger("pxl-print-cut")
+
 ARTWORKS: Dict[str, Dict[str, object]] = {}
+_PRINT_JOBS_LOCK = threading.Lock()
+_PRINT_JOBS: Dict[str, Dict[str, Any]] = {}
 
 
 def _load_saved_settings() -> Dict[str, object]:
@@ -645,6 +652,111 @@ def printer_status(ip: Optional[str] = None, port: Optional[int] = None):
         return JSONResponse(status_code=400, content={"online": False, "error": str(exc)})
 
 
+def _start_background_print(
+    *,
+    ip: str,
+    port: int,
+    pdf_bytes: bytes,
+    sheet_w_in: float,
+    sheet_h_in: float,
+    job_name: str,
+    media_source: str,
+    media_type: str,
+    print_quality: int,
+    copies: int,
+) -> Dict[str, Any]:
+    token = uuid.uuid4().hex[:12]
+    started = time.monotonic()
+    entry: Dict[str, Any] = {
+        "job_token": token,
+        "host": ip,
+        "port": port,
+        "status": "running",
+        "stage": "preparing",
+        "progress": 2,
+        "message": f"Starting print job to {ip}…",
+        "bytes_sent": 0,
+        "total_bytes": 0,
+        "started_at": started,
+        "elapsed_s": 0.0,
+        "result": None,
+        "error": None,
+    }
+    with _PRINT_JOBS_LOCK:
+        # Keep memory bounded: prune oldest finished jobs beyond 20
+        finished = [k for k, v in _PRINT_JOBS.items() if v["status"] != "running"]
+        for old_k in finished[:-20]:
+            _PRINT_JOBS.pop(old_k, None)
+        _PRINT_JOBS[token] = entry
+
+    def _on_progress(stage: str, pct: int, msg: str, sent: int, total: int) -> None:
+        with _PRINT_JOBS_LOCK:
+            j = _PRINT_JOBS.get(token)
+            if j is not None:
+                j["stage"] = stage
+                j["progress"] = pct
+                j["message"] = msg
+                j["bytes_sent"] = sent
+                j["total_bytes"] = total
+                j["elapsed_s"] = round(time.monotonic() - started, 1)
+
+    def _worker() -> None:
+        try:
+            res = print_pdf_to_ipp(
+                host=ip,
+                port=port,
+                pdf_bytes=pdf_bytes,
+                sheet_w_in=sheet_w_in,
+                sheet_h_in=sheet_h_in,
+                job_name=job_name,
+                media_source=media_source,
+                media_type=media_type,
+                print_quality=print_quality,
+                copies=copies,
+                progress_cb=_on_progress,
+            )
+            with _PRINT_JOBS_LOCK:
+                j = _PRINT_JOBS.get(token)
+                if j is not None:
+                    j["status"] = "done"
+                    j["stage"] = "done"
+                    j["progress"] = 100
+                    j["elapsed_s"] = res.get("elapsed_s", round(time.monotonic() - started, 1))
+                    j["result"] = res
+        except Exception as exc:
+            logger.exception("Direct print job %s to %s:%s failed", token, ip, port)
+            with _PRINT_JOBS_LOCK:
+                j = _PRINT_JOBS.get(token)
+                if j is not None:
+                    j["status"] = "error"
+                    j["stage"] = "error"
+                    j["error"] = f"Failed to print to {ip}:{port}: {exc}"
+                    j["message"] = j["error"]
+                    j["elapsed_s"] = round(time.monotonic() - started, 1)
+
+    threading.Thread(target=_worker, name=f"ipp-print-{token}", daemon=True).start()
+    return {
+        "ok": True,
+        "async": True,
+        "job_token": token,
+        "host": ip,
+        "port": port,
+    }
+
+
+@app.get("/api/printer/job/{token}")
+def get_printer_job(token: str):
+    with _PRINT_JOBS_LOCK:
+        j = _PRINT_JOBS.get(token)
+        if j is None:
+            raise HTTPException(status_code=404, detail="Print job not found.")
+        snap = dict(j)
+    if snap["status"] == "running":
+        snap["elapsed_s"] = round(time.monotonic() - snap["started_at"], 1)
+    snap.pop("started_at", None)
+    return snap
+
+
 @app.post("/api/printer/print")
 def print_on_lan_printer(req: JobRequest):
     settings = _load_saved_settings()
@@ -661,21 +773,18 @@ def print_on_lan_printer(req: JobRequest):
         show_cut_lines=req.show_cut_lines,
         draw_trim_ticks=split.trim_ticks,
     )
-    try:
-        return print_pdf_to_ipp(
-            host=ip,
-            port=port,
-            pdf_bytes=pdf_bytes,
-            sheet_w_in=sheet.sheet_w,
-            sheet_h_in=sheet.sheet_h,
-            job_name=req.job_name or "Romeo Sheet",
-            media_source=req.printer_media_source,
-            media_type=req.printer_media_type,
-            print_quality=req.printer_quality,
-            copies=req.printer_copies,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Failed to print to {ip}:{port}: {exc}")
+    return _start_background_print(
+        ip=ip,
+        port=port,
+        pdf_bytes=pdf_bytes,
+        sheet_w_in=sheet.sheet_w,
+        sheet_h_in=sheet.sheet_h,
+        job_name=req.job_name or "Romeo Sheet",
+        media_source=req.printer_media_source,
+        media_type=req.printer_media_type,
+        print_quality=req.printer_quality,
+        copies=req.printer_copies,
+    )
 
 
 # --- Calibration & Romeo Direct Wi-Fi ---

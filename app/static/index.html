@@ -470,6 +470,15 @@
             <input type="number" id="printCopies" value="1" min="1" max="50">
           </label>
         </div>
+
+        <div id="printProgressBox" class="update-progress hidden">
+          <div class="range-label">
+            <span id="printProgressMsg">Preparing sheet…</span>
+            <strong id="printProgressPct">0%</strong>
+          </div>
+          <progress id="printProgressBar" max="100" value="0"></progress>
+          <p class="helper-text" id="printProgressHint">Streams live as the printer prints (High Quality 13×19 takes ~2–3 min). Safe to hide this dialog.</p>
+        </div>
       </div>
 
       <div class="modal-actions space-between">
@@ -645,6 +654,6 @@
   <iframe id="browserPrintFrame" class="hidden" title="Browser Print Frame"></iframe>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>

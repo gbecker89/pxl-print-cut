@@ -6,7 +6,7 @@ services:
     image: ghcr.io/gbecker89/pxl-print-cut:latest
     container_name: pxl-print-cut
     restart: unless-stopped
-    mem_limit: 512m
+    mem_limit: 1g
     ports:
       - "8120:8000"
     volumes:

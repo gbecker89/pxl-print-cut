@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
+import logging
+import socket
 import ssl
 import struct
 import time
+import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
+
+logger = logging.getLogger(__name__)
 
 # PWG Raster header layout matching cups_page_header2_t (exact 1796 bytes, big-endian 'RaS2')
 # 4 x 64s (256) + 25 x I (100) + 13 x I (52) + 7 x f (28) + 16 x I (64) + 16 x f (64)
@@ -89,7 +95,35 @@ def _ipp_collection(name: str, members: List[Tuple[int, str, bytes]]) -> bytes:
     return out
 
 
+def _configure_stream_socket(sock: Optional[socket.socket]) -> None:
+    """Tune socket for long-lived, backpressured LAN printer streaming."""
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        pass
+    # Keep send buffer modest (128 KB) so progress tracks printer intake closely
+    # and the printer drains chunks smoothly without large kernel stalls.
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
+    except OSError:
+        pass
+    for opt_name, val in (
+        ("TCP_KEEPIDLE", 30),
+        ("TCP_KEEPINTVL", 10),
+        ("TCP_KEEPCNT", 6),
+    ):
+        opt = getattr(socket, opt_name, None)
+        if opt is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+            except OSError:
+                pass
+
+
 def _ipp_post(ip: str, port: int, path: str, body: bytes, timeout: float = 10.0) -> bytes:
+    """Short-request IPP POST (used for read-only attribute probes)."""
     ctx = ssl._create_unverified_context()
     path = path if path.startswith("/") else "/" + path
     url = f"https://{ip}:{port}{path}"
@@ -102,8 +136,10 @@ def _ipp_post(ip: str, port: int, path: str, body: bytes, timeout: float = 10.0)
     try:
         with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
             return resp.read()
-    except Exception:
-        # Fallback to plain HTTP IPP if printer doesn't use TLS
+    except (ssl.SSLError, urllib.error.URLError) as exc:
+        # Only fall back to plain HTTP IPP if TLS itself isn't supported; never mask timeouts
+        if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError):
+            raise
         http_url = f"http://{ip}:{port}{path}"
         req2 = urllib.request.Request(
             http_url,
@@ -113,6 +149,73 @@ def _ipp_post(ip: str, port: int, path: str, body: bytes, timeout: float = 10.0)
         )
         with urllib.request.urlopen(req2, timeout=timeout) as resp:
             return resp.read()
+
+
+def _ipp_post_stream(
+    ip: str,
+    port: int,
+    path: str,
+    ipp_header: bytes,
+    doc_payload: bytes,
+    timeout: float = 600.0,
+    chunk_size: int = 32768,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+) -> bytes:
+    """Stream an IPP Print-Job request over IPPS (TLS) with plain-HTTP fallback on handshake only.
+
+    Inkjet printers like the Epson ET-8550 have small receive buffers and TCP-backpressure
+    the upload socket in real time as the printhead advances (a High Quality 13x19 sheet can
+    take 2–4+ minutes). Streaming in 32 KB chunks with a generous 600s socket timeout and
+    TCP keepalive prevents mid-page EOF truncation, and avoids duplicating doc_payload in RAM.
+    """
+    path = path if path.startswith("/") else "/" + path
+    total_doc = len(doc_payload)
+    total_len = len(ipp_header) + total_doc
+
+    conn: Optional[http.client.HTTPConnection] = None
+    ctx = ssl._create_unverified_context()
+    try:
+        tls_conn = http.client.HTTPSConnection(ip, port, timeout=timeout, context=ctx)
+        tls_conn.connect()
+        conn = tls_conn
+    except (ssl.SSLError, ConnectionResetError, ConnectionAbortedError, OSError) as tls_exc:
+        # TLS handshake failed before any bytes were sent — try plain HTTP IPP
+        logger.info("IPPS TLS connect to %s:%s failed (%s); trying plain HTTP IPP", ip, port, tls_exc)
+        plain_conn = http.client.HTTPConnection(ip, port, timeout=timeout)
+        plain_conn.connect()
+        conn = plain_conn
+
+    try:
+        _configure_stream_socket(conn.sock)
+        conn.putrequest("POST", path)
+        conn.putheader("Content-Type", "application/ipp")
+        conn.putheader("Content-Length", str(total_len))
+        conn.putheader("Connection", "close")
+        conn.endheaders()
+
+        conn.send(ipp_header)
+
+        mv = memoryview(doc_payload)
+        sent = 0
+        if progress_cb:
+            progress_cb(0, total_doc)
+        while sent < total_doc:
+            end = min(sent + chunk_size, total_doc)
+            conn.send(mv[sent:end])
+            sent = end
+            if progress_cb:
+                progress_cb(sent, total_doc)
+
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status >= 400:
+            raise RuntimeError(f"Printer HTTP {resp.status} {resp.reason}")
+        return raw
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def _parse_ipp_response(raw: bytes) -> Tuple[int, Dict[str, List[Any]]]:
@@ -269,6 +372,7 @@ def pdf_to_pwg_raster(
     media_type: str = "photographic-glossy",
     media_position: int = 0,
     print_quality: int = 4,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
 ) -> Tuple[bytes, int, int, float, float]:
     """Render a 1-page PDF at exact physical DPI into a PWG 5102.4 RaS2 sRGB raster stream.
 
@@ -287,6 +391,7 @@ def pdf_to_pwg_raster(
         width_px = pix.width
         height_px = pix.height
         raw_rgb = pix.samples  # tightly packed RGB bytes (width_px * height_px * 3)
+        del pix
     finally:
         doc.close()
 
@@ -349,7 +454,7 @@ def pdf_to_pwg_raster(
     cups_int_16[0] = 1  # TotalPageCount = 1
     cups_int_16[1] = 1  # CrossFeedTransform = 1 (normal)
     cups_int_16[2] = 1  # FeedTransform = 1 (normal)
-    cups_int_16[14] = print_quality  # PrintQuality (4=normal, 5=high)
+    cups_int_16[8] = print_quality  # PWG 5102.4 Table 6: PrintQuality (4=normal, 5=high)
     cups_real_16 = [0.0] * 16
 
     header = struct.pack(
@@ -374,6 +479,8 @@ def pdf_to_pwg_raster(
 
     # Encode scanlines with vertical repeat coalescing (huge compression win on white margins!)
     y = 0
+    step_report = max(1, height_px // 20)
+    next_report = step_report
     while y < height_px:
         start = y * bytes_per_line
         line = raw_rgb[start : start + bytes_per_line]
@@ -386,6 +493,13 @@ def pdf_to_pwg_raster(
         out.append(repeat - 1)
         out.extend(_pack_pwg_scanline_rgb(line, width_px))
         y += repeat
+        if progress_cb and y >= next_report:
+            progress_cb(y, height_px)
+            next_report = y + step_report
+
+    del raw_rgb
+    if progress_cb:
+        progress_cb(height_px, height_px)
 
     return bytes(out), width_px, height_px, feed_w_in, feed_h_in
 
@@ -416,24 +530,38 @@ def print_pdf_to_ipp(
     print_quality: int = 4,
     copies: int = 1,
     path: str = "/ipp/print",
+    progress_cb: Optional[Callable[[str, int, str, int, int], None]] = None,
 ) -> Dict[str, Any]:
     """Submit exact 1:1 print job to any IPP/AirPrint printer (auto PDF or native-DPI PWG Raster)."""
     ip = validate_printer_host(host)
     copies = max(1, min(50, int(copies)))
     print_quality = 5 if int(print_quality) >= 5 else 4
 
+    def report(stage: str, pct: int, msg: str, sent: int = 0, total: int = 0) -> None:
+        if progress_cb:
+            progress_cb(stage, max(0, min(100, int(pct))), msg, sent, total)
+
     t0 = time.monotonic()
-    caps = probe_printer(ip, port, path=path, timeout=3.0)
+    report("probing", 3, f"Checking printer {ip}…")
+    caps = probe_printer(ip, port, path=path, timeout=4.0)
     use_pdf = bool(caps.get("supports_pdf")) and not (sheet_w_in > sheet_h_in)
     dpi = int(caps.get("pwg_dpi") or 360)
+    short_model = str(caps.get("model") or ip).replace("EPSON ", "").replace(" Series", "")
 
     if use_pdf:
         doc_format = "application/pdf"
         doc_payload = pdf_bytes
         feed_w_in, feed_h_in = sheet_w_in, sheet_h_in
         raster_info = "vector PDF"
+        report("rasterizing", 20, "Prepared vector PDF…", 0, len(doc_payload))
     else:
         doc_format = "image/pwg-raster"
+        report("rasterizing", 5, f"Rasterizing {sheet_w_in:g}×{sheet_h_in:g}\" sheet at {dpi} DPI…")
+
+        def _on_raster(done_rows: int, total_rows: int) -> None:
+            pct = 5 + int((done_rows / max(1, total_rows)) * 20)
+            report("rasterizing", pct, f"Rasterizing {dpi} DPI ({int(done_rows * 100 / max(1, total_rows))}%)…")
+
         doc_payload, w_px, h_px, feed_w_in, feed_h_in = pdf_to_pwg_raster(
             pdf_bytes=pdf_bytes,
             sheet_w_in=sheet_w_in,
@@ -441,6 +569,7 @@ def print_pdf_to_ipp(
             dpi=dpi,
             media_type=media_type,
             print_quality=print_quality,
+            progress_cb=_on_raster,
         )
         raster_info = f"{w_px}x{h_px} @ {dpi} DPI"
 
@@ -449,45 +578,81 @@ def print_pdf_to_ipp(
     y_dim = int(round(feed_h_in * 2540.0))
 
     uri = f"ipps://{ip}:{port}{path}"
-    body = bytearray(struct.pack(">BBHI", 2, 0, 0x0002, 2))  # Print-Job (0x0002)
-    body += b"\x01"  # operation-attributes-tag
-    body += _ipp_str(0x47, "attributes-charset", "utf-8")
-    body += _ipp_str(0x48, "attributes-natural-language", "en")
-    body += _ipp_str(0x45, "printer-uri", uri)
-    body += _ipp_str(0x42, "requesting-user-name", "romeo-cut")
-    body += _ipp_str(0x42, "job-name", job_name[:80])
-    body += _ipp_str(0x49, "document-format", doc_format)
+    ipp_header = bytearray(struct.pack(">BBHI", 2, 0, 0x0002, 2))  # Print-Job (0x0002)
+    ipp_header += b"\x01"  # operation-attributes-tag
+    ipp_header += _ipp_str(0x47, "attributes-charset", "utf-8")
+    ipp_header += _ipp_str(0x48, "attributes-natural-language", "en")
+    ipp_header += _ipp_str(0x45, "printer-uri", uri)
+    ipp_header += _ipp_str(0x42, "requesting-user-name", "pxl-print-cut")
+    ipp_header += _ipp_str(0x42, "job-name", job_name[:80])
+    ipp_header += _ipp_str(0x49, "document-format", doc_format)
 
-    body += b"\x02"  # job-attributes-tag
-    body += _ipp_int(0x21, "copies", copies)
-    body += _ipp_int(0x23, "print-quality", print_quality)
-    body += _ipp_str(0x44, "print-scaling", "none")
-    body += _ipp_str(0x44, "print-color-mode", "color")
+    ipp_header += b"\x02"  # job-attributes-tag
+    ipp_header += _ipp_int(0x21, "copies", copies)
+    ipp_header += _ipp_int(0x23, "print-quality", print_quality)
+    ipp_header += _ipp_str(0x44, "print-scaling", "none")
+    ipp_header += _ipp_str(0x44, "print-color-mode", "color")
 
     # Assemble media-col with standard 3.00mm (300) bordered margins -> ZERO borderless expansion
-    body += _ipp_attr(0x34, "media-col", b"")
-    body += _ipp_str(0x4A, "", "media-size")
-    body += _ipp_attr(0x34, "", b"")
-    body += _ipp_str(0x4A, "", "x-dimension")
-    body += _ipp_attr(0x21, "", struct.pack(">i", x_dim))
-    body += _ipp_str(0x4A, "", "y-dimension")
-    body += _ipp_attr(0x21, "", struct.pack(">i", y_dim))
-    body += _ipp_attr(0x37, "", b"")  # end media-size
+    ipp_header += _ipp_attr(0x34, "media-col", b"")
+    ipp_header += _ipp_str(0x4A, "", "media-size")
+    ipp_header += _ipp_attr(0x34, "", b"")
+    ipp_header += _ipp_str(0x4A, "", "x-dimension")
+    ipp_header += _ipp_attr(0x21, "", struct.pack(">i", x_dim))
+    ipp_header += _ipp_str(0x4A, "", "y-dimension")
+    ipp_header += _ipp_attr(0x21, "", struct.pack(">i", y_dim))
+    ipp_header += _ipp_attr(0x37, "", b"")  # end media-size
     for mside in ("media-bottom-margin", "media-left-margin", "media-right-margin", "media-top-margin"):
-        body += _ipp_str(0x4A, "", mside)
-        body += _ipp_attr(0x21, "", struct.pack(">i", 300))  # 3.00 mm standard bordered
+        ipp_header += _ipp_str(0x4A, "", mside)
+        ipp_header += _ipp_attr(0x21, "", struct.pack(">i", 300))  # 3.00 mm standard bordered
     if media_source:
-        body += _ipp_str(0x4A, "", "media-source")
-        body += _ipp_attr(0x44, "", media_source.encode("utf-8"))
+        ipp_header += _ipp_str(0x4A, "", "media-source")
+        ipp_header += _ipp_attr(0x44, "", media_source.encode("utf-8"))
     if media_type:
-        body += _ipp_str(0x4A, "", "media-type")
-        body += _ipp_attr(0x44, "", media_type.encode("utf-8"))
-    body += _ipp_attr(0x37, "", b"")  # end media-col
+        ipp_header += _ipp_str(0x4A, "", "media-type")
+        ipp_header += _ipp_attr(0x44, "", media_type.encode("utf-8"))
+    ipp_header += _ipp_attr(0x37, "", b"")  # end media-col
 
-    body += b"\x03"  # end-of-attributes
-    body += doc_payload
+    ipp_header += b"\x03"  # end-of-attributes
 
-    raw_resp = _ipp_post(ip, port, path, bytes(body), timeout=30.0)
+    total_bytes = len(doc_payload)
+    total_mb = total_bytes / (1024 * 1024)
+    logger.info(
+        "Streaming print job '%s' to %s:%s (%s, %.2f MB, quality=%d, media=%s/%s)",
+        job_name, ip, port, raster_info, total_mb, print_quality, media_source, media_type,
+    )
+
+    def _on_stream(sent: int, total: int) -> None:
+        frac = sent / max(1, total)
+        pct = 25 + int(frac * 72)
+        sent_mb = sent / (1024 * 1024)
+        if sent >= total:
+            report(
+                "finalizing",
+                97,
+                f"Sent all {total_mb:.1f} MB — waiting for {short_model} confirmation…",
+                sent,
+                total,
+            )
+        else:
+            report(
+                "streaming",
+                pct,
+                f"Streaming to {short_model}: {sent_mb:.1f} / {total_mb:.1f} MB ({int(frac * 100)}%)…",
+                sent,
+                total,
+            )
+
+    raw_resp = _ipp_post_stream(
+        ip=ip,
+        port=port,
+        path=path,
+        ipp_header=bytes(ipp_header),
+        doc_payload=doc_payload,
+        timeout=600.0,
+        chunk_size=32768,
+        progress_cb=_on_stream,
+    )
     status, attrs = _parse_ipp_response(raw_resp)
     elapsed = round(time.monotonic() - t0, 2)
 
@@ -495,15 +660,23 @@ def print_pdf_to_ipp(
         msg = attrs.get("status-message", [f"IPP error 0x{status:04x}"])[0]
         raise RuntimeError(f"Printer rejected job (0x{status:04x}): {msg}")
 
+    job_id = attrs.get("job-id", [None])[0]
+    logger.info(
+        "Print job '%s' accepted by %s (job_id=%s, %.2f MB in %.1fs)",
+        job_name, ip, job_id, total_mb, elapsed,
+    )
+    job_label = job_id if job_id is not None else "ok"
+    report("done", 100, f"Sent full {total_mb:.1f} MB job to {short_model} (Job #{job_label})!", total_bytes, total_bytes)
+
     return {
         "ok": True,
         "host": ip,
         "port": port,
-        "job_id": attrs.get("job-id", [None])[0],
+        "job_id": job_id,
         "status_message": attrs.get("status-message", ["successful-ok"])[0],
         "format": doc_format,
         "raster_px": raster_info,
-        "bytes_sent": len(doc_payload),
+        "bytes_sent": total_bytes,
         "copies": copies,
         "media_source": media_source,
         "media_type": media_type,
