@@ -1145,6 +1145,153 @@ input[type="range"] {
   justify-content: flex-end;
 }
 
+/* Artwork DPI bar */
+.dpi-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.55rem 0.65rem;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.dpi-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.45rem;
+}
+
+.dpi-row > label {
+  flex: 1;
+  min-width: 0;
+}
+
+.dpi-apply-btn {
+  flex: 0 0 auto;
+  height: 30px;
+  white-space: nowrap;
+}
+
+.dpi-auto-row {
+  margin: 0;
+  font-size: 0.74rem;
+}
+
+.art-size-hint {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Print Queue pill & modal list */
+.queue-pill {
+  border-color: color-mix(in srgb, var(--brand) 55%, var(--border));
+  background: color-mix(in srgb, var(--brand) 12%, var(--surface-2));
+}
+
+.status-dot.printing {
+  background: var(--brand);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 25%, transparent);
+}
+
+.print-queue-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--border);
+}
+
+.print-queue-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.8rem;
+}
+
+.print-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.pq-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.5rem 0.6rem;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 0.77rem;
+}
+
+.pq-item.running {
+  border-color: color-mix(in srgb, var(--brand) 60%, var(--border));
+}
+
+.pq-item.error {
+  border-color: rgba(239, 68, 68, 0.5);
+}
+
+.pq-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+}
+
+.pq-title {
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pq-meta {
+  font-size: 0.71rem;
+  color: var(--muted);
+}
+
+.pq-badge {
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.1rem 0.42rem;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.pq-badge.running {
+  background: color-mix(in srgb, var(--brand) 18%, var(--surface));
+  border-color: color-mix(in srgb, var(--brand) 55%, var(--border));
+  color: var(--text);
+}
+
+.pq-badge.done {
+  background: rgba(16, 185, 129, 0.15);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #10b981;
+}
+
+.pq-badge.error {
+  background: rgba(239, 68, 68, 0.15);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #ef4444;
+}
+
+.pq-item progress {
+  width: 100%;
+  height: 7px;
+  accent-color: var(--brand);
+}
+
 .toast {
   position: fixed;
   bottom: 1rem;

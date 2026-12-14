@@ -12,8 +12,9 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -38,6 +39,7 @@ from app.library import ProjectLibrary
 from app.printer import (
     MEDIA_SOURCE_LABELS,
     MEDIA_TYPE_LABELS,
+    PrintJobCancelledError,
     print_pdf_to_ipp,
     probe_printer,
 )
@@ -86,6 +88,11 @@ logger = logging.getLogger("pxl-print-cut")
 ARTWORKS: Dict[str, Dict[str, object]] = {}
 _PRINT_JOBS_LOCK = threading.Lock()
 _PRINT_JOBS: Dict[str, Dict[str, Any]] = {}
+_PRINT_JOB_ORDER: List[str] = []
+_PRINT_JOB_PAYLOADS: Dict[str, Dict[str, Any]] = {}
+_PRINT_JOB_CANCEL: Dict[str, threading.Event] = {}
+_PRINTER_QUEUES: Dict[Tuple[str, int], Deque[str]] = {}
+_PRINTER_WORKERS: Dict[Tuple[str, int], threading.Thread] = {}
 
 
 def _load_saved_settings() -> Dict[str, object]:
@@ -98,6 +105,8 @@ def _load_saved_settings() -> Dict[str, object]:
         "printer_media_source": "rear",
         "printer_media_type": "photographic-glossy",
         "printer_quality": 4,
+        "artwork_dpi": 300,
+        "auto_size_dpi": True,
         "scale_x": 1.0,
         "scale_y": 1.0,
         "offset_x_mm": 0.0,
@@ -131,7 +140,15 @@ def _load_artworks_from_disk() -> None:
             art_id = meta["id"]
             img_path = ARTWORK_DIR / f"{art_id}.png"
             if img_path.exists():
-                meta["bytes"] = img_path.read_bytes()
+                raw = img_path.read_bytes()
+                if "suggested_shape" not in meta:
+                    try:
+                        with Image.open(io.BytesIO(raw)) as pil:
+                            meta["suggested_shape"] = _detect_suggested_shape(pil)
+                        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+                    except Exception:
+                        meta["suggested_shape"] = "rect"
+                meta["bytes"] = raw
                 ARTWORKS[art_id] = meta
         except Exception:
             continue
@@ -331,6 +348,37 @@ def update_settings(payload: Dict[str, object]):
     return current
 
 
+def _detect_suggested_shape(pil: Image.Image) -> str:
+    """Detect whether an uploaded image is likely a circle, rounded_rect, or rect."""
+    w, h = pil.size
+    if w <= 0 or h <= 0:
+        return "rect"
+    is_square = abs(w - h) / max(w, h) <= 0.02
+    has_alpha = pil.mode in ("RGBA", "LA") or (pil.mode == "P" and "transparency" in pil.info)
+    if has_alpha:
+        rgba = pil.convert("RGBA")
+        corners = [
+            rgba.getpixel((0, 0))[3],
+            rgba.getpixel((w - 1, 0))[3],
+            rgba.getpixel((0, h - 1))[3],
+            rgba.getpixel((w - 1, h - 1))[3],
+        ]
+        if all(a < 128 for a in corners):
+            # Sample 11% inward on all 4 diagonals: outside an inscribed circle, inside typical rounded rects
+            dx = max(1, int(w * 0.11))
+            dy = max(1, int(h * 0.11))
+            diags = [
+                rgba.getpixel((dx, dy))[3],
+                rgba.getpixel((w - 1 - dx, dy))[3],
+                rgba.getpixel((dx, h - 1 - dy))[3],
+                rgba.getpixel((w - 1 - dx, h - 1 - dy))[3],
+            ]
+            if is_square and all(a < 128 for a in diags):
+                return "circle"
+            return "rounded_rect"
+    return "rect"
+
+
 @app.get("/api/artworks")
 def list_artworks():
     return [
@@ -339,6 +387,7 @@ def list_artworks():
             "name": a["name"],
             "width": a["width"],
             "height": a["height"],
+            "suggested_shape": a.get("suggested_shape", "rect"),
             "url": f"/api/artworks/{a['id']}/image",
         }
         for a in ARTWORKS.values()
@@ -374,11 +423,13 @@ async def upload_artwork(file: UploadFile = File(...)):
 
     art_id = uuid.uuid4().hex[:10]
     w, h = pil.size
+    suggested_shape = _detect_suggested_shape(pil)
     meta = {
         "id": art_id,
         "name": Path(filename).stem,
         "width": w,
         "height": h,
+        "suggested_shape": suggested_shape,
     }
     (ARTWORK_DIR / f"{art_id}.png").write_bytes(img_bytes)
     (ARTWORK_DIR / f"{art_id}.json").write_text(json.dumps(meta), encoding="utf-8")
@@ -652,6 +703,149 @@ def printer_status(ip: Optional[str] = None, port: Optional[int] = None):
         return JSONResponse(status_code=400, content={"online": False, "error": str(exc)})
 
 
+def _serialize_print_job_locked(token: str) -> Optional[Dict[str, Any]]:
+    j = _PRINT_JOBS.get(token)
+    if j is None:
+        return None
+    snap = dict(j)
+    if snap["status"] == "running" and snap.get("started_at"):
+        snap["elapsed_s"] = round(time.monotonic() - snap["started_at"], 1)
+    # Compute 1-based queue position among active+queued jobs on the same printer
+    key = (snap["host"], snap["port"])
+    q = _PRINTER_QUEUES.get(key)
+    pos = 0
+    if snap["status"] == "running":
+        pos = 1
+    elif snap["status"] == "queued" and q is not None:
+        # Count if a job is currently running on this printer
+        running_on_printer = any(
+            v["status"] == "running" and v["host"] == snap["host"] and v["port"] == snap["port"]
+            for v in _PRINT_JOBS.values()
+        )
+        try:
+            idx = list(q).index(token)
+            pos = idx + (2 if running_on_printer else 1)
+        except ValueError:
+            pos = 0
+    snap["queue_position"] = pos
+    snap.pop("started_at", None)
+    snap.pop("created_at", None)
+    return snap
+
+
+def _printer_queue_worker(printer_key: Tuple[str, int]) -> None:
+    ip, port = printer_key
+    ran_any = False
+    while True:
+        with _PRINT_JOBS_LOCK:
+            q = _PRINTER_QUEUES.get(printer_key)
+            token = None
+            while q:
+                cand = q.popleft()
+                j = _PRINT_JOBS.get(cand)
+                ev = _PRINT_JOB_CANCEL.get(cand)
+                if j is None or j["status"] != "queued" or (ev and ev.is_set()):
+                    _PRINT_JOB_PAYLOADS.pop(cand, None)
+                    _PRINT_JOB_CANCEL.pop(cand, None)
+                    continue
+                token = cand
+                j["status"] = "running"
+                j["stage"] = "preparing"
+                j["progress"] = 3
+                j["started_at"] = time.monotonic()
+                j["message"] = f"Starting '{j['job_name']}' on {ip}…"
+                payload = _PRINT_JOB_PAYLOADS.pop(cand, None)
+                cancel_ev = ev
+                break
+            if token is None:
+                _PRINTER_WORKERS.pop(printer_key, None)
+                return
+
+        if payload is None:
+            with _PRINT_JOBS_LOCK:
+                j = _PRINT_JOBS.get(token)
+                if j is not None:
+                    j["status"] = "error"
+                    j["stage"] = "error"
+                    j["error"] = "Missing print payload."
+                    j["message"] = j["error"]
+            continue
+
+        # Brief cooldown between back-to-back sheets so the printer clears the previous job
+        if ran_any:
+            if cancel_ev is not None:
+                if cancel_ev.wait(2.0):
+                    with _PRINT_JOBS_LOCK:
+                        j = _PRINT_JOBS.get(token)
+                        if j is not None:
+                            j["status"] = "cancelled"
+                            j["stage"] = "cancelled"
+                            j["message"] = "Cancelled before printing."
+                        _PRINT_JOB_CANCEL.pop(token, None)
+                    continue
+            else:
+                time.sleep(2.0)
+
+        started = time.monotonic()
+
+        def _on_progress(stage: str, pct: int, msg: str, sent: int, total: int, _tok: str = token, _st: float = started) -> None:
+            with _PRINT_JOBS_LOCK:
+                j = _PRINT_JOBS.get(_tok)
+                if j is not None:
+                    j["stage"] = stage
+                    j["progress"] = pct
+                    j["message"] = msg
+                    j["bytes_sent"] = sent
+                    j["total_bytes"] = total
+                    j["elapsed_s"] = round(time.monotonic() - _st, 1)
+
+        try:
+            res = print_pdf_to_ipp(
+                host=ip,
+                port=port,
+                pdf_bytes=payload["pdf_bytes"],
+                sheet_w_in=payload["sheet_w_in"],
+                sheet_h_in=payload["sheet_h_in"],
+                job_name=payload["job_name"],
+                media_source=payload["media_source"],
+                media_type=payload["media_type"],
+                print_quality=payload["print_quality"],
+                copies=payload["copies"],
+                progress_cb=_on_progress,
+                cancel_event=cancel_ev,
+            )
+            ran_any = True
+            with _PRINT_JOBS_LOCK:
+                j = _PRINT_JOBS.get(token)
+                if j is not None:
+                    j["status"] = "done"
+                    j["stage"] = "done"
+                    j["progress"] = 100
+                    j["elapsed_s"] = res.get("elapsed_s", round(time.monotonic() - started, 1))
+                    j["result"] = res
+        except PrintJobCancelledError:
+            with _PRINT_JOBS_LOCK:
+                j = _PRINT_JOBS.get(token)
+                if j is not None:
+                    j["status"] = "cancelled"
+                    j["stage"] = "cancelled"
+                    j["message"] = "Cancelled before streaming."
+                    j["elapsed_s"] = round(time.monotonic() - started, 1)
+        except Exception as exc:
+            logger.exception("Direct print job %s to %s:%s failed", token, ip, port)
+            with _PRINT_JOBS_LOCK:
+                j = _PRINT_JOBS.get(token)
+                if j is not None:
+                    j["status"] = "error"
+                    j["stage"] = "error"
+                    j["error"] = f"Failed to print to {ip}:{port}: {exc}"
+                    j["message"] = j["error"]
+                    j["elapsed_s"] = round(time.monotonic() - started, 1)
+        finally:
+            with _PRINT_JOBS_LOCK:
+                _PRINT_JOB_CANCEL.pop(token, None)
+
+
 def _start_background_print(
     *,
     ip: str,
@@ -664,97 +858,167 @@ def _start_background_print(
     media_type: str,
     print_quality: int,
     copies: int,
+    summary: str = "",
 ) -> Dict[str, Any]:
     token = uuid.uuid4().hex[:12]
-    started = time.monotonic()
+    now = time.monotonic()
+    printer_key = (ip, port)
+    qual_lbl = "High" if int(print_quality) >= 5 else "Normal"
+    copies_lbl = f" ×{copies}" if int(copies) > 1 else ""
+    auto_summary = summary or f'{sheet_w_in:g}"×{sheet_h_in:g}" · {qual_lbl}{copies_lbl}'
+
     entry: Dict[str, Any] = {
         "job_token": token,
+        "job_name": job_name,
+        "summary": auto_summary,
         "host": ip,
         "port": port,
-        "status": "running",
-        "stage": "preparing",
-        "progress": 2,
-        "message": f"Starting print job to {ip}…",
+        "copies": copies,
+        "print_quality": print_quality,
+        "media_type": media_type,
+        "status": "queued",
+        "stage": "queued",
+        "progress": 0,
+        "message": f"Queued for {ip}…",
         "bytes_sent": 0,
         "total_bytes": 0,
-        "started_at": started,
+        "created_at": now,
+        "started_at": None,
         "elapsed_s": 0.0,
         "result": None,
         "error": None,
     }
+    payload = {
+        "pdf_bytes": pdf_bytes,
+        "sheet_w_in": sheet_w_in,
+        "sheet_h_in": sheet_h_in,
+        "job_name": job_name,
+        "media_source": media_source,
+        "media_type": media_type,
+        "print_quality": print_quality,
+        "copies": copies,
+    }
+
     with _PRINT_JOBS_LOCK:
-        # Keep memory bounded: prune oldest finished jobs beyond 20
-        finished = [k for k, v in _PRINT_JOBS.items() if v["status"] != "running"]
-        for old_k in finished[:-20]:
+        # Keep memory bounded: prune oldest finished jobs beyond 25
+        finished = [k for k in _PRINT_JOB_ORDER if k in _PRINT_JOBS and _PRINT_JOBS[k]["status"] not in ("running", "queued")]
+        for old_k in finished[:-25]:
             _PRINT_JOBS.pop(old_k, None)
+            if old_k in _PRINT_JOB_ORDER:
+                _PRINT_JOB_ORDER.remove(old_k)
+
         _PRINT_JOBS[token] = entry
+        _PRINT_JOB_ORDER.append(token)
+        _PRINT_JOB_PAYLOADS[token] = payload
+        _PRINT_JOB_CANCEL[token] = threading.Event()
 
-    def _on_progress(stage: str, pct: int, msg: str, sent: int, total: int) -> None:
-        with _PRINT_JOBS_LOCK:
-            j = _PRINT_JOBS.get(token)
-            if j is not None:
-                j["stage"] = stage
-                j["progress"] = pct
-                j["message"] = msg
-                j["bytes_sent"] = sent
-                j["total_bytes"] = total
-                j["elapsed_s"] = round(time.monotonic() - started, 1)
+        q = _PRINTER_QUEUES.setdefault(printer_key, deque())
+        q.append(token)
 
-    def _worker() -> None:
-        try:
-            res = print_pdf_to_ipp(
-                host=ip,
-                port=port,
-                pdf_bytes=pdf_bytes,
-                sheet_w_in=sheet_w_in,
-                sheet_h_in=sheet_h_in,
-                job_name=job_name,
-                media_source=media_source,
-                media_type=media_type,
-                print_quality=print_quality,
-                copies=copies,
-                progress_cb=_on_progress,
+        worker = _PRINTER_WORKERS.get(printer_key)
+        if worker is None or not worker.is_alive():
+            worker = threading.Thread(
+                target=_printer_queue_worker,
+                args=(printer_key,),
+                name=f"ipp-queue-{ip}-{port}",
+                daemon=True,
             )
-            with _PRINT_JOBS_LOCK:
-                j = _PRINT_JOBS.get(token)
-                if j is not None:
-                    j["status"] = "done"
-                    j["stage"] = "done"
-                    j["progress"] = 100
-                    j["elapsed_s"] = res.get("elapsed_s", round(time.monotonic() - started, 1))
-                    j["result"] = res
-        except Exception as exc:
-            logger.exception("Direct print job %s to %s:%s failed", token, ip, port)
-            with _PRINT_JOBS_LOCK:
-                j = _PRINT_JOBS.get(token)
-                if j is not None:
-                    j["status"] = "error"
-                    j["stage"] = "error"
-                    j["error"] = f"Failed to print to {ip}:{port}: {exc}"
-                    j["message"] = j["error"]
-                    j["elapsed_s"] = round(time.monotonic() - started, 1)
+            _PRINTER_WORKERS[printer_key] = worker
+            worker.start()
 
-    threading.Thread(target=_worker, name=f"ipp-print-{token}", daemon=True).start()
+        snap = _serialize_print_job_locked(token) or {}
+        q_pos = snap.get("queue_position", 1)
+
     return {
         "ok": True,
         "async": True,
+        "queued": q_pos > 1,
+        "queue_position": q_pos,
         "job_token": token,
         "host": ip,
         "port": port,
     }
+
+
+@app.get("/api/printer/queue")
+def get_printer_queue():
+    with _PRINT_JOBS_LOCK:
+        jobs = []
+        running_count = 0
+        queued_count = 0
+        for tok in _PRINT_JOB_ORDER:
+            snap = _serialize_print_job_locked(tok)
+            if snap is None:
+                continue
+            if snap["status"] == "running":
+                running_count += 1
+            elif snap["status"] == "queued":
+                queued_count += 1
+            jobs.append(snap)
+    # Show running first, then queued in FIFO order, then recent finished newest-first
+    running = [j for j in jobs if j["status"] == "running"]
+    queued = [j for j in jobs if j["status"] == "queued"]
+    finished = list(reversed([j for j in jobs if j["status"] not in ("running", "queued")]))[:12]
+    return {
+        "running_count": running_count,
+        "queued_count": queued_count,
+        "active_count": running_count + queued_count,
+        "jobs": running + queued + finished,
+    }
+
+
+@app.delete("/api/printer/queue/completed")
+def clear_completed_print_jobs():
+    with _PRINT_JOBS_LOCK:
+        removed = 0
+        for tok in list(_PRINT_JOB_ORDER):
+            j = _PRINT_JOBS.get(tok)
+            if j and j["status"] not in ("running", "queued"):
+                _PRINT_JOBS.pop(tok, None)
+                _PRINT_JOB_ORDER.remove(tok)
+                removed += 1
+    return {"ok": True, "removed": removed}
 
 
 @app.get("/api/printer/job/{token}")
 def get_printer_job(token: str):
     with _PRINT_JOBS_LOCK:
+        snap = _serialize_print_job_locked(token)
+    if snap is None:
+        raise HTTPException(status_code=404, detail="Print job not found.")
+    return snap
+
+
+@app.delete("/api/printer/job/{token}")
+def cancel_printer_job(token: str):
+    with _PRINT_JOBS_LOCK:
         j = _PRINT_JOBS.get(token)
         if j is None:
             raise HTTPException(status_code=404, detail="Print job not found.")
-        snap = dict(j)
-    if snap["status"] == "running":
-        snap["elapsed_s"] = round(time.monotonic() - snap["started_at"], 1)
-    snap.pop("started_at", None)
-    return snap
+        if j["status"] == "queued":
+            j["status"] = "cancelled"
+            j["stage"] = "cancelled"
+            j["message"] = "Removed from print queue."
+            _PRINT_JOB_PAYLOADS.pop(token, None)
+            ev = _PRINT_JOB_CANCEL.pop(token, None)
+            if ev:
+                ev.set()
+            q = _PRINTER_QUEUES.get((j["host"], j["port"]))
+            if q and token in q:
+                q.remove(token)
+            return {"ok": True, "status": "cancelled"}
+        if j["status"] == "running" and j["stage"] in ("preparing", "probing", "rasterizing", "waiting_printer"):
+            ev = _PRINT_JOB_CANCEL.get(token)
+            if ev:
+                ev.set()
+            j["message"] = "Cancelling…"
+            return {"ok": True, "status": "cancelling"}
+        if j["status"] == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="This sheet is already streaming to the printer. Cancel it on the printer screen if needed.",
+            )
+        return {"ok": True, "status": j["status"]}
 
 
 @app.post("/api/printer/print")
@@ -773,6 +1037,10 @@ def print_on_lan_printer(req: JobRequest):
         show_cut_lines=req.show_cut_lines,
         draw_trim_ticks=split.trim_ticks,
     )
+    active = sum(1 for s in layout.slots if s.enabled)
+    qual_lbl = "High" if int(req.printer_quality) >= 5 else "Normal"
+    copies_lbl = f" ×{req.printer_copies}" if int(req.printer_copies) > 1 else ""
+    summary = f'{active} labels · {sheet.sheet_w:g}"×{sheet.sheet_h:g}" · {qual_lbl}{copies_lbl}'
     return _start_background_print(
         ip=ip,
         port=port,
@@ -784,6 +1052,7 @@ def print_on_lan_printer(req: JobRequest):
         media_type=req.printer_media_type,
         print_quality=req.printer_quality,
         copies=req.printer_copies,
+        summary=summary,
     )
 
 

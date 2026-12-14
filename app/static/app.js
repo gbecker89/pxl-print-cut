@@ -23,6 +23,11 @@ const state = {
   // Update state
   updateInfo: null,
   updatePollTimer: null,
+  // Print queue & DPI auto-size state
+  printQueue: [],
+  printQueueTimer: null,
+  seenJobStatus: {},
+  lastAutoJobName: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -753,8 +758,128 @@ function renderArtTray() {
   syncArtControls();
 }
 
+function getArtworkDpi() {
+  const sel = $("artworkDpiSelect");
+  if (!sel) return 300;
+  const raw = sel.value === "custom" ? parseFloat($("artworkDpiCustom").value) : parseFloat(sel.value);
+  if (!Number.isFinite(raw) || raw < 36) return 300;
+  return Math.min(2400, Math.max(36, Math.round(raw)));
+}
+
+function setArtworkDpiUI(dpi) {
+  const d = Math.min(2400, Math.max(36, Math.round(Number(dpi) || 300)));
+  const sel = $("artworkDpiSelect");
+  const customWrap = $("artworkDpiCustomWrap");
+  const customInput = $("artworkDpiCustom");
+  if (!sel) return;
+  const presets = ["150", "200", "300", "360", "600"];
+  if (presets.includes(String(d))) {
+    sel.value = String(d);
+    customWrap.classList.add("hidden");
+  } else {
+    sel.value = "custom";
+    customWrap.classList.remove("hidden");
+  }
+  customInput.value = String(d);
+  updateArtSizeHint();
+}
+
+function setShapeUI(shape) {
+  state.shape = shape;
+  document.querySelectorAll("#shapePresets .pill").forEach((b) => {
+    b.classList.toggle("active", b.dataset.shape === shape);
+  });
+  const isCircle = shape === "circle";
+  $("lblWidthLabel").firstChild.textContent = isCircle ? "Diameter (in)" : "Width (in)";
+  $("lblHeightWrap").classList.toggle("hidden", isCircle);
+  $("lblRadiusWrap").classList.toggle("hidden", shape !== "rounded_rect");
+}
+
+function updateArtSizeHint() {
+  const hint = $("artSizeHint");
+  if (!hint) return;
+  const art = state.artworks.find((a) => a.id === state.activeArtId);
+  if (!art || !art.width || !art.height) {
+    hint.classList.add("hidden");
+    return;
+  }
+  const dpi = getArtworkDpi();
+  const wIn = art.width / dpi;
+  const hIn = art.height / dpi;
+  hint.textContent = `${art.width}×${art.height} px → ${wIn.toFixed(2)}" × ${hIn.toFixed(2)}" @ ${dpi} DPI`;
+  hint.classList.remove("hidden");
+}
+
+function applyArtworkDpiSize(art, { notify = true, resetSlots = false } = {}) {
+  if (!art || !art.width || !art.height) return;
+  const dpi = getArtworkDpi();
+  const rawW = art.width / dpi;
+  const rawH = art.height / dpi;
+  const isSquare = Math.abs(art.width - art.height) / Math.max(art.width, art.height, 1) <= 0.02;
+
+  // Pick a compatible shape so non-square artwork isn't squashed into a circle
+  if (art.suggested_shape === "circle") {
+    setShapeUI("circle");
+  } else if (art.suggested_shape === "rounded_rect" && state.shape === "circle") {
+    setShapeUI("rounded_rect");
+  } else if (!isSquare && state.shape === "circle") {
+    setShapeUI("rect");
+  }
+
+  // Fit inside current sheet's usable area if the raw DPI dimensions exceed the sheet
+  const p = getPayload();
+  const bufIn = (p.mark_buffer_mm || 0.5) / 25.4;
+  const bleed = p.bleed || 0;
+  const usableW = Math.max(0.5, p.sheet_w - p.margin_left - p.margin_right - 2 * bufIn - 2 * bleed);
+  const usableH = Math.max(0.5, p.sheet_h - p.top_band - p.margin_bottom - 2 * bufIn - 2 * bleed);
+
+  let targetW = rawW;
+  let targetH = rawH;
+  let clamped = false;
+  const fitsNormal = rawW <= usableW + 1e-4 && rawH <= usableH + 1e-4;
+  const fitsRotated = rawH <= usableW + 1e-4 && rawW <= usableH + 1e-4;
+  if (!fitsNormal && !fitsRotated) {
+    const sNorm = Math.min(usableW / rawW, usableH / rawH);
+    const sRot = Math.min(usableW / rawH, usableH / rawW);
+    const scale = Math.max(sNorm, sRot) * 0.995;
+    targetW = Math.max(0.5, rawW * scale);
+    targetH = Math.max(0.5, rawH * scale);
+    clamped = true;
+  }
+
+  const fmtIn = (v) => String(Number(Math.max(0.25, v).toFixed(3)));
+  if (state.shape === "circle") {
+    const diam = Math.min(targetW, targetH);
+    $("labelW").value = fmtIn(diam);
+    $("labelH").value = fmtIn(diam);
+  } else {
+    $("labelW").value = fmtIn(targetW);
+    $("labelH").value = fmtIn(targetH);
+  }
+
+  state.packMode = "auto";
+  state.disabledIndices.clear();
+  if (resetSlots) {
+    state.slotArtMap = {};
+  }
+  updateArtSizeHint();
+  drawCropPreview();
+  scheduleLayout(true);
+
+  if (notify) {
+    const dimText = state.shape === "circle"
+      ? `${Number(Math.min(targetW, targetH).toFixed(2))}" circle`
+      : `${Number(targetW.toFixed(2))}" × ${Number(targetH.toFixed(2))}"`;
+    const note = clamped
+      ? `Sized to ${dimText} (scaled to fit sheet — raw ${rawW.toFixed(1)}"×${rawH.toFixed(1)}" @ ${dpi} DPI)`
+      : `Sized to ${dimText} @ ${dpi} DPI · maximized sheet packing`;
+    showToast(note, 4200);
+  }
+}
+
 function syncArtControls() {
   const box = $("artControls");
+  updateArtSizeHint();
   if (!state.activeArtId) {
     box.classList.add("hidden");
     return;
@@ -770,6 +895,7 @@ function syncArtControls() {
 }
 
 async function uploadFiles(files) {
+  let lastArt = null;
   for (const file of files) {
     const fd = new FormData();
     fd.append("file", file);
@@ -787,12 +913,19 @@ async function uploadFiles(files) {
     state.artworks.push(art);
     state.activeArtId = art.id;
     state.artTransforms[art.id] = { fit: "cover", zoom: 1.0, rotation: 0, pan_x: 0, pan_y: 0 };
-    if ($("jobName").value === "labels") {
+    lastArt = art;
+    const curName = $("jobName").value.trim();
+    if (!curName || curName === "labels" || curName === state.lastAutoJobName) {
       $("jobName").value = art.name;
+      state.lastAutoJobName = art.name;
     }
   }
   renderArtTray();
-  scheduleLayout(false);
+  if (lastArt && $("autoSizeDpi")?.checked) {
+    applyArtworkDpiSize(lastArt, { notify: true, resetSlots: files.length === 1 });
+  } else {
+    scheduleLayout(false);
+  }
 }
 
 // --- Direct Printer & Romeo Status ---
@@ -937,12 +1070,7 @@ function openPrintDialog(savedProject = null) {
     $("printModalSub").textContent =
       `Sends an exact 1:1 360 DPI bordered raster (3 mm margins, zero scaling) straight to ${p.printer_ip}:${p.printer_port}.`;
   }
-  if (!state.activePrintToken) {
-    $("printProgressBox").classList.add("hidden");
-    $("printProgressBar").value = 0;
-    $("printProgressPct").textContent = "0%";
-    $("btnCancelPrint").textContent = "Cancel";
-  }
+  refreshPrintQueue();
   $("printDialog").showModal();
 }
 
@@ -998,76 +1126,186 @@ async function triggerBrowserPrint(pdfBlob, filename = "PXL_PRINT.pdf") {
   };
 }
 
-async function pollPrintJob(token, btn, origLabel) {
-  state.activePrintToken = token;
-  const box = $("printProgressBox");
-  const bar = $("printProgressBar");
-  const msg = $("printProgressMsg");
-  const pct = $("printProgressPct");
-  const cancelBtn = $("btnCancelPrint");
-  box.classList.remove("hidden");
-  cancelBtn.textContent = "Hide (Prints in Background)";
+function renderPrintQueue(queueData) {
+  const jobs = queueData?.jobs || [];
+  const runningCount = queueData?.running_count || 0;
+  const queuedCount = queueData?.queued_count || 0;
+  const activeCount = queueData?.active_count || 0;
+  const finishedCount = jobs.length - activeCount;
 
-  try {
-    while (state.activePrintToken === token) {
-      const res = await fetch(`/api/printer/job/${encodeURIComponent(token)}`);
-      const job = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(job.detail || "Lost print job status");
-      }
-      const pVal = Number(job.progress || 0);
-      const elapsed = Number(job.elapsed_s || 0);
-      bar.value = pVal;
-      pct.textContent = `${pVal}%`;
-      msg.textContent = elapsed >= 1
+  // Update topbar live queue pill
+  const pill = $("printQueuePill");
+  const pillText = $("printQueuePillText");
+  if (pill && pillText) {
+    if (activeCount > 0) {
+      const activeJob = jobs.find((j) => j.status === "running") || jobs[0];
+      const pct = activeJob ? `${Number(activeJob.progress || 0)}%` : "";
+      pillText.textContent = queuedCount > 0
+        ? `Printing (${pct}) · +${queuedCount} Queued`
+        : `Printing (${pct})`;
+      pill.classList.remove("hidden");
+    } else {
+      pill.classList.add("hidden");
+    }
+  }
+
+  // Update Print button label so user knows they can queue more sheets
+  const printBtn = $("btnPrintDirect");
+  if (printBtn && !printBtn.disabled) {
+    printBtn.textContent = activeCount > 0 ? "Add to Print Queue" : "Print to ET-8550";
+  }
+
+  // Render queue list inside Print Dialog
+  const sec = $("printQueueSection");
+  const list = $("printQueueList");
+  const countBadge = $("printQueueCount");
+  const clearBtn = $("btnClearPrintQueue");
+  if (!sec || !list) return;
+
+  if (!jobs.length) {
+    sec.classList.add("hidden");
+    return;
+  }
+  sec.classList.remove("hidden");
+  countBadge.textContent = activeCount > 0
+    ? `${runningCount} active${queuedCount > 0 ? ` · ${queuedCount} queued` : ""}`
+    : `${jobs.length} recent`;
+  if (clearBtn) clearBtn.classList.toggle("hidden", finishedCount === 0);
+
+  list.innerHTML = "";
+  for (const job of jobs) {
+    const item = document.createElement("div");
+    item.className = `pq-item ${job.status}`;
+
+    const top = document.createElement("div");
+    top.className = "pq-top";
+
+    const title = document.createElement("span");
+    title.className = "pq-title";
+    title.textContent = job.job_name || "Sheet";
+    title.title = `${job.job_name || "Sheet"} — ${job.summary || ""}`;
+
+    const right = document.createElement("div");
+    right.className = "btn-row";
+
+    const badge = document.createElement("span");
+    badge.className = `pq-badge ${job.status}`;
+    if (job.status === "running") badge.textContent = `${Number(job.progress || 0)}%`;
+    else if (job.status === "queued") badge.textContent = `#${job.queue_position || "?"} Queued`;
+    else if (job.status === "done") badge.textContent = "Done";
+    else if (job.status === "cancelled") badge.textContent = "Cancelled";
+    else badge.textContent = "Failed";
+    right.appendChild(badge);
+
+    if (
+      job.status === "queued" ||
+      (job.status === "running" && ["preparing", "probing", "rasterizing", "waiting_printer"].includes(job.stage))
+    ) {
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn btn-ghost btn-xs";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.addEventListener("click", () => cancelQueuedPrintJob(job.job_token));
+      right.appendChild(cancelBtn);
+    }
+
+    top.append(title, right);
+    item.appendChild(top);
+
+    const meta = document.createElement("div");
+    meta.className = "pq-meta";
+    const elapsed = Number(job.elapsed_s || 0);
+    if (job.status === "running") {
+      meta.textContent = elapsed >= 1
         ? `${job.message || "Streaming…"} (${Math.round(elapsed)}s)`
         : (job.message || "Preparing…");
+    } else if (job.status === "queued") {
+      meta.textContent = `${job.summary || ""} · Waiting for printer`.replace(/^ · /, "");
+    } else if (job.status === "done") {
+      const r = job.result || {};
+      meta.textContent = `${job.summary || ""} · Job #${r.job_id ?? "ok"} (${r.elapsed_s ?? elapsed}s)`.replace(/^ · /, "");
+    } else if (job.status === "error") {
+      meta.textContent = job.error || job.message || "Printer error";
+    } else {
+      meta.textContent = job.message || "Cancelled";
+    }
+    item.appendChild(meta);
 
-      if (job.status === "done") {
-        const r = job.result || {};
-        if ($("printDialog").open) $("printDialog").close();
-        showToast(
-          `Printed full sheet to ET-8550 (Job #${r.job_id ?? "ok"}, ${r.raster_px || "360 DPI"}, ${r.elapsed_s ?? elapsed}s)!`,
-          6000
-        );
-        checkPrinterStatus();
-        return;
-      }
-      if (job.status === "error") {
-        const errText = job.error || job.message || "Printer error";
-        msg.textContent = errText;
-        showToast(`Print failed: ${errText}`, 9000);
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 450));
+    if (job.status === "running") {
+      const bar = document.createElement("progress");
+      bar.max = 100;
+      bar.value = Number(job.progress || 0);
+      item.appendChild(bar);
     }
-  } catch (err) {
-    msg.textContent = `Print status error: ${err.message || err}`;
-    showToast(`Print error: ${err.message || err}`, 8000);
+
+    list.appendChild(item);
+  }
+}
+
+async function cancelQueuedPrintJob(token) {
+  try {
+    const res = await fetch(`/api/printer/job/${encodeURIComponent(token)}`, { method: "DELETE" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(data.detail || "Could not cancel print job", 5000);
+    } else {
+      showToast("Cancelled queued print job");
+    }
   } finally {
-    if (state.activePrintToken === token) {
-      state.activePrintToken = null;
+    refreshPrintQueue();
+  }
+}
+
+async function clearCompletedPrintJobs() {
+  await fetch("/api/printer/queue/completed", { method: "DELETE" }).catch(() => {});
+  refreshPrintQueue();
+}
+
+async function refreshPrintQueue() {
+  clearTimeout(state.printQueueTimer);
+  state.printQueueTimer = null;
+  try {
+    const res = await fetch("/api/printer/queue");
+    if (!res.ok) return;
+    const data = await res.json();
+    state.printQueue = data.jobs || [];
+
+    // Notify on state transitions (running/queued -> done or error)
+    let anyFinishedNow = false;
+    for (const j of state.printQueue) {
+      const prev = state.seenJobStatus[j.job_token];
+      if ((prev === "running" || prev === "queued") && j.status === "done") {
+        const r = j.result || {};
+        showToast(
+          `Finished printing "${j.job_name}" (Job #${r.job_id ?? "ok"}, ${r.elapsed_s ?? j.elapsed_s}s)!`,
+          5500
+        );
+        anyFinishedNow = true;
+      } else if ((prev === "running" || prev === "queued") && j.status === "error") {
+        showToast(`Print failed for "${j.job_name}": ${j.error || "Printer error"}`, 9000);
+        anyFinishedNow = true;
+      }
+      state.seenJobStatus[j.job_token] = j.status;
     }
-    btn.disabled = false;
-    btn.textContent = origLabel;
-    cancelBtn.textContent = "Cancel";
+    if (anyFinishedNow) checkPrinterStatus();
+
+    renderPrintQueue(data);
+
+    if ((data.active_count || 0) > 0) {
+      state.printQueueTimer = setTimeout(refreshPrintQueue, 650);
+    }
+  } catch {
+    // Retry gently if transient network hiccup while modal is open
+    if ($("printDialog")?.open) {
+      state.printQueueTimer = setTimeout(refreshPrintQueue, 1500);
+    }
   }
 }
 
 async function executeDirectPrint() {
   const btn = $("btnPrintDirect");
-  const box = $("printProgressBox");
-  const bar = $("printProgressBar");
-  const msg = $("printProgressMsg");
-  const pct = $("printProgressPct");
-
   btn.disabled = true;
-  const orig = btn.textContent;
-  btn.textContent = "Printing…";
-  box.classList.remove("hidden");
-  bar.value = 3;
-  pct.textContent = "3%";
-  msg.textContent = "Preparing print sheet…";
+  btn.textContent = "Queueing…";
 
   try {
     const p = getPayload();
@@ -1093,14 +1331,18 @@ async function executeDirectPrint() {
     }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      msg.textContent = data.detail || "Printer error";
       showToast(`Print failed: ${data.detail || "Printer error"}`, 7000);
-      btn.disabled = false;
-      btn.textContent = orig;
       return;
     }
     if (data.job_token) {
-      await pollPrintJob(data.job_token, btn, orig);
+      state.seenJobStatus[data.job_token] = data.queued ? "queued" : "running";
+      const label = state.pendingPrintProject ? state.pendingPrintProject.name : p.job_name;
+      if (data.queued) {
+        showToast(`Added "${label}" to Print Queue (#${data.queue_position})`, 4000);
+      } else {
+        showToast(`Started printing "${label}" to ET-8550`, 3500);
+      }
+      await refreshPrintQueue();
       return;
     }
     $("printDialog").close();
@@ -1109,13 +1351,12 @@ async function executeDirectPrint() {
       5000
     );
     checkPrinterStatus();
-    btn.disabled = false;
-    btn.textContent = orig;
   } catch (err) {
-    msg.textContent = `Print failed: ${err.message || err}`;
     showToast(`Print failed: ${err.message || err}`, 7000);
+  } finally {
     btn.disabled = false;
-    btn.textContent = orig;
+    const hasActive = state.printQueue.some((j) => j.status === "running" || j.status === "queued");
+    btn.textContent = hasActive ? "Add to Print Queue" : "Print to ET-8550";
   }
 }
 
@@ -1554,6 +1795,8 @@ async function loadInitialState() {
       $("printMediaSource").value = s.printer_media_source ?? "rear";
       $("printMediaType").value = s.printer_media_type ?? "photographic-glossy";
       $("printQuality").value = String(s.printer_quality ?? 4);
+      setArtworkDpiUI(s.artwork_dpi ?? 300);
+      $("autoSizeDpi").checked = s.auto_size_dpi !== false;
       $("topBand").value = s.top_band ?? 1.5;
       $("topBandRange").value = s.top_band ?? 1.5;
       $("topBandVal").textContent = `${Number(s.top_band ?? 1.5).toFixed(2)}"`;
@@ -1589,6 +1832,7 @@ async function loadInitialState() {
   await Promise.all([fetchLayout(), refreshLibraryData()]);
   checkPrinterStatus();
   checkRomeoStatus();
+  refreshPrintQueue();
   // Quiet background check for newer GitHub releases
   setTimeout(() => checkForAppUpdate(true), 2000);
 }
@@ -1669,6 +1913,35 @@ function bindEvents() {
     e.preventDefault();
     dz.classList.remove("dragover");
     if (e.dataTransfer.files?.length) uploadFiles(e.dataTransfer.files);
+  });
+
+  // Artwork DPI selector & Size & Max button
+  $("artworkDpiSelect").addEventListener("change", () => {
+    const isCustom = $("artworkDpiSelect").value === "custom";
+    $("artworkDpiCustomWrap").classList.toggle("hidden", !isCustom);
+    if (!isCustom) {
+      $("artworkDpiCustom").value = $("artworkDpiSelect").value;
+    }
+    updateArtSizeHint();
+    const art = state.artworks.find((a) => a.id === state.activeArtId);
+    if (art && $("autoSizeDpi").checked) {
+      applyArtworkDpiSize(art, { notify: true, resetSlots: false });
+    }
+  });
+  $("artworkDpiCustom").addEventListener("change", () => {
+    updateArtSizeHint();
+    const art = state.artworks.find((a) => a.id === state.activeArtId);
+    if (art && $("autoSizeDpi").checked) {
+      applyArtworkDpiSize(art, { notify: true, resetSlots: false });
+    }
+  });
+  $("btnApplyDpiSize").addEventListener("click", () => {
+    const art = state.artworks.find((a) => a.id === state.activeArtId);
+    if (!art) {
+      showToast("Upload or select an artwork first.");
+      return;
+    }
+    applyArtworkDpiSize(art, { notify: true, resetSlots: false });
   });
 
   // Art transform controls & interactive pan/crop dragging
@@ -2005,6 +2278,8 @@ function bindEvents() {
   });
 
   $("btnPrintOpen").addEventListener("click", () => openPrintDialog(null));
+  $("printQueuePill").addEventListener("click", () => openPrintDialog(null));
+  $("btnClearPrintQueue").addEventListener("click", clearCompletedPrintJobs);
   $("btnCancelPrint").addEventListener("click", () => $("printDialog").close());
   $("printForm").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -2113,6 +2388,8 @@ function bindEvents() {
         printer_media_source: p.printer_media_source,
         printer_media_type: p.printer_media_type,
         printer_quality: p.printer_quality,
+        artwork_dpi: getArtworkDpi(),
+        auto_size_dpi: $("autoSizeDpi").checked,
         top_band: p.top_band,
         margin_left: p.margin_left,
         margin_right: p.margin_right,

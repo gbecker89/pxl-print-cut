@@ -8,6 +8,7 @@ import logging
 import socket
 import ssl
 import struct
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -16,6 +17,14 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import fitz  # PyMuPDF
 
 logger = logging.getLogger(__name__)
+
+
+class PrinterBusyError(RuntimeError):
+    """Raised when an IPP printer returns 0x0507 (server-error-busy)."""
+
+
+class PrintJobCancelledError(RuntimeError):
+    """Raised when a queued or waiting print job is cancelled by the user."""
 
 # PWG Raster header layout matching cups_page_header2_t (exact 1796 bytes, big-endian 'RaS2')
 # 4 x 64s (256) + 25 x I (100) + 13 x I (52) + 7 x f (28) + 16 x I (64) + 16 x f (64)
@@ -531,17 +540,24 @@ def print_pdf_to_ipp(
     copies: int = 1,
     path: str = "/ipp/print",
     progress_cb: Optional[Callable[[str, int, str, int, int], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    max_busy_wait_s: float = 600.0,
 ) -> Dict[str, Any]:
     """Submit exact 1:1 print job to any IPP/AirPrint printer (auto PDF or native-DPI PWG Raster)."""
     ip = validate_printer_host(host)
     copies = max(1, min(50, int(copies)))
     print_quality = 5 if int(print_quality) >= 5 else 4
 
+    def check_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise PrintJobCancelledError("Print job cancelled before streaming.")
+
     def report(stage: str, pct: int, msg: str, sent: int = 0, total: int = 0) -> None:
         if progress_cb:
             progress_cb(stage, max(0, min(100, int(pct))), msg, sent, total)
 
     t0 = time.monotonic()
+    check_cancelled()
     report("probing", 3, f"Checking printer {ip}…")
     caps = probe_printer(ip, port, path=path, timeout=4.0)
     use_pdf = bool(caps.get("supports_pdf")) and not (sheet_w_in > sheet_h_in)
@@ -559,6 +575,7 @@ def print_pdf_to_ipp(
         report("rasterizing", 5, f"Rasterizing {sheet_w_in:g}×{sheet_h_in:g}\" sheet at {dpi} DPI…")
 
         def _on_raster(done_rows: int, total_rows: int) -> None:
+            check_cancelled()
             pct = 5 + int((done_rows / max(1, total_rows)) * 20)
             report("rasterizing", pct, f"Rasterizing {dpi} DPI ({int(done_rows * 100 / max(1, total_rows))}%)…")
 
@@ -572,6 +589,8 @@ def print_pdf_to_ipp(
             progress_cb=_on_raster,
         )
         raster_info = f"{w_px}x{h_px} @ {dpi} DPI"
+
+    check_cancelled()
 
     # Exact sheet dimensions in hundredths of mm (standard IPP unit)
     x_dim = int(round(feed_w_in * 2540.0))
@@ -614,13 +633,36 @@ def print_pdf_to_ipp(
     ipp_header += _ipp_attr(0x37, "", b"")  # end media-col
 
     ipp_header += b"\x03"  # end-of-attributes
+    ipp_header_bytes = bytes(ipp_header)
 
     total_bytes = len(doc_payload)
     total_mb = total_bytes / (1024 * 1024)
-    logger.info(
-        "Streaming print job '%s' to %s:%s (%s, %.2f MB, quality=%d, media=%s/%s)",
-        job_name, ip, port, raster_info, total_mb, print_quality, media_source, media_type,
-    )
+
+    def _sleep_cancellable(seconds: float) -> None:
+        if cancel_event is not None:
+            if cancel_event.wait(seconds):
+                raise PrintJobCancelledError("Print job cancelled while waiting for printer.")
+        else:
+            time.sleep(seconds)
+
+    # Wait for printer to finish any active sheet before streaming (avoids 0x0507 busy)
+    wait_start = time.monotonic()
+    while True:
+        check_cancelled()
+        st = probe_printer(ip, port, path=path, timeout=4.0)
+        if not st.get("online") or st.get("state") != "Printing":
+            break
+        waited = time.monotonic() - wait_start
+        if waited >= max_busy_wait_s:
+            raise PrinterBusyError(f"{short_model} stayed busy printing for {int(waited)}s.")
+        report(
+            "waiting_printer",
+            25,
+            f"Waiting for {short_model} to finish current sheet ({int(waited)}s)…",
+            0,
+            total_bytes,
+        )
+        _sleep_cancellable(2.5)
 
     def _on_stream(sent: int, total: int) -> None:
         frac = sent / max(1, total)
@@ -643,17 +685,42 @@ def print_pdf_to_ipp(
                 total,
             )
 
-    raw_resp = _ipp_post_stream(
-        ip=ip,
-        port=port,
-        path=path,
-        ipp_header=bytes(ipp_header),
-        doc_payload=doc_payload,
-        timeout=600.0,
-        chunk_size=32768,
-        progress_cb=_on_stream,
-    )
-    status, attrs = _parse_ipp_response(raw_resp)
+    # Stream job, retrying automatically if the printer momentarily reports 0x0507 (busy)
+    attempt = 0
+    while True:
+        check_cancelled()
+        attempt += 1
+        logger.info(
+            "Streaming print job '%s' to %s:%s (attempt %d, %s, %.2f MB, quality=%d, media=%s/%s)",
+            job_name, ip, port, attempt, raster_info, total_mb, print_quality, media_source, media_type,
+        )
+        raw_resp = _ipp_post_stream(
+            ip=ip,
+            port=port,
+            path=path,
+            ipp_header=ipp_header_bytes,
+            doc_payload=doc_payload,
+            timeout=600.0,
+            chunk_size=32768,
+            progress_cb=_on_stream,
+        )
+        status, attrs = _parse_ipp_response(raw_resp)
+        if status == 0x0507:  # server-error-busy
+            waited = time.monotonic() - wait_start
+            if waited >= max_busy_wait_s:
+                raise PrinterBusyError(f"{short_model} remained busy (0x0507) after {int(waited)}s.")
+            logger.info("Printer %s returned 0x0507 (busy) for '%s'; retrying in 3s…", ip, job_name)
+            report(
+                "waiting_printer",
+                25,
+                f"{short_model} is busy finishing the previous sheet — retrying shortly…",
+                0,
+                total_bytes,
+            )
+            _sleep_cancellable(3.0)
+            continue
+        break
+
     elapsed = round(time.monotonic() - t0, 2)
 
     if status >= 0x0400:
