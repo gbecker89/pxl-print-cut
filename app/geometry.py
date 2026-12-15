@@ -991,3 +991,169 @@ def generate_calibration_pair(
 
     plt_text = generate_plt(layout, test_label, cal)
     return buf.getvalue(), plt_text
+
+
+def compute_auto_size_for_artwork(
+    *,
+    width_px: int,
+    height_px: int,
+    suggested_shape: str,
+    sheet: SheetSpec,
+    bleed: float = 0.0,
+    dpi: float = 300.0,
+    shape_override: Optional[str] = None,
+) -> Dict[str, object]:
+    """Compute physical inches & compatible shape for an artwork at a target DPI.
+
+    Matches the UI's auto-size behavior: keeps exact pixels/DPI when it fits in either
+    normal or 90-degree rotated orientation on the sheet; scales down proportionally
+    only if the artwork is larger than the usable sheet area.
+    """
+    eff_dpi = max(36.0, min(2400.0, float(dpi or 300.0)))
+    raw_w = max(0.25, width_px / eff_dpi)
+    raw_h = max(0.25, height_px / eff_dpi)
+    is_square = abs(width_px - height_px) / max(width_px, height_px, 1) <= 0.02
+
+    if shape_override in ("circle", "oval", "rect", "rounded_rect"):
+        shape = shape_override
+    elif suggested_shape == "circle":
+        shape = "circle"
+    elif suggested_shape == "rounded_rect":
+        shape = "rounded_rect"
+    else:
+        shape = "circle" if (suggested_shape == "circle" and is_square) else "rect"
+
+    buf_in = sheet.mark_buffer_mm / MM_PER_IN
+    usable_w = max(0.5, sheet.sheet_w - sheet.margin_left - sheet.margin_right - 2.0 * buf_in - 2.0 * bleed)
+    usable_h = max(0.5, sheet.sheet_h - sheet.top_band - sheet.margin_bottom - 2.0 * buf_in - 2.0 * bleed)
+
+    target_w, target_h = raw_w, raw_h
+    clamped = False
+    fits_normal = raw_w <= usable_w + 1e-4 and raw_h <= usable_h + 1e-4
+    fits_rot = raw_h <= usable_w + 1e-4 and raw_w <= usable_h + 1e-4
+    if not fits_normal and not fits_rot:
+        s_norm = min(usable_w / raw_w, usable_h / raw_h)
+        s_rot = min(usable_w / raw_h, usable_h / raw_w)
+        scale = max(s_norm, s_rot) * 0.995
+        target_w = max(0.5, raw_w * scale)
+        target_h = max(0.5, raw_h * scale)
+        clamped = True
+
+    if shape == "circle":
+        diam = round(min(target_w, target_h), 3)
+        out_w = out_h = diam
+    else:
+        out_w = round(target_w, 3)
+        out_h = round(target_h, 3)
+
+    return {
+        "dpi": eff_dpi,
+        "raw_width_in": round(raw_w, 3),
+        "raw_height_in": round(raw_h, 3),
+        "width": out_w,
+        "height": out_h,
+        "shape": shape,
+        "clamped": clamped,
+    }
+
+
+def render_preview_png(
+    *,
+    sheet: SheetSpec,
+    label: LabelSpec,
+    layout: LayoutResult,
+    artworks: Dict[str, Dict[str, object]],
+    show_cut_lines: bool = True,
+    draw_trim_ticks: bool = True,
+    show_overlays: bool = True,
+    show_slot_numbers: bool = True,
+    dpi: int = 96,
+) -> bytes:
+    """Render a visual PNG preview of the exact printed sheet for human or multimodal-LLM review."""
+    import fitz  # PyMuPDF
+    from PIL import ImageDraw
+
+    eff_dpi = max(36, min(200, int(dpi or 96)))
+    pdf_bytes = generate_print_pdf(
+        sheet=sheet,
+        label=label,
+        layout=layout,
+        artworks=artworks,
+        show_cut_lines=show_cut_lines,
+        draw_trim_ticks=draw_trim_ticks,
+    )
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        pix = doc[0].get_pixmap(dpi=eff_dpi, colorspace=fitz.csRGB, alpha=False)
+        base = Image.frombytes("RGB", (pix.width, pix.height), pix.samples).convert("RGBA")
+    finally:
+        doc.close()
+
+    if show_overlays or show_slot_numbers:
+        overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        w_px, h_px = base.size
+        px_per_in_x = w_px / max(0.1, sheet.sheet_w)
+        px_per_in_y = h_px / max(0.1, sheet.sheet_h)
+
+        def to_xy(x_in: float, y_in: float) -> Tuple[float, float]:
+            return x_in * px_per_in_x, (sheet.sheet_h - y_in) * px_per_in_y
+
+        if show_overlays:
+            # Top matless roller band
+            if sheet.top_band > 0.01:
+                band_h = int(round(sheet.top_band * px_per_in_y))
+                draw.rectangle([(0, 0), (w_px, band_h)], fill=(245, 158, 11, 45))
+                draw.line([(0, band_h), (w_px, band_h)], fill=(217, 119, 6, 220), width=2)
+                draw.text(
+                    (12, max(4, band_h // 2 - 6)),
+                    f'MATLESS ROLLER ZONE ({sheet.top_band:.2f}" — NO PRINT / CUT)',
+                    fill=(146, 64, 14, 235),
+                )
+
+            # Split trim lines & gutters
+            sr = layout.split
+            if sr and (sr.horiz_cuts or sr.vert_cuts):
+                g_px_y = sr.gutter_in * px_per_in_y
+                g_px_x = sr.gutter_in * px_per_in_x
+                for y_in in sr.horiz_cuts:
+                    _, py = to_xy(0.0, y_in)
+                    if g_px_y > 1:
+                        draw.rectangle([(0, py - g_px_y / 2), (w_px, py + g_px_y / 2)], fill=(236, 72, 153, 35))
+                    draw.line([(0, py), (w_px, py)], fill=(219, 39, 119, 220), width=2)
+                for x_in in sr.vert_cuts:
+                    px, _ = to_xy(x_in, 0.0)
+                    if g_px_x > 1:
+                        draw.rectangle([(px - g_px_x / 2, 0), (px + g_px_x / 2, h_px)], fill=(236, 72, 153, 35))
+                    draw.line([(px, 0), (px, h_px)], fill=(219, 39, 119, 220), width=2)
+
+            # Skipped slots
+            for s in layout.slots:
+                if not s.enabled:
+                    cx, cy = to_xy(s.cx, s.cy)
+                    hw = (s.w * px_per_in_x) / 2.0
+                    hh = (s.h * px_per_in_y) / 2.0
+                    draw.rectangle([(cx - hw, cy - hh), (cx + hw, cy + hh)], outline=(148, 163, 184, 180), width=2)
+                    draw.line([(cx - hw, cy - hh), (cx + hw, cy + hh)], fill=(148, 163, 184, 160), width=1)
+                    draw.line([(cx + hw, cy - hh), (cx - hw, cy + hh)], fill=(148, 163, 184, 160), width=1)
+
+        if show_slot_numbers:
+            for s in layout.slots:
+                cx, cy = to_xy(s.cx, s.cy)
+                tag = f"#{s.index}" if s.enabled else f"#{s.index} (skip)"
+                pad_x, pad_y = 6, 3
+                tw = len(tag) * 6 + pad_x * 2
+                th = 14 + pad_y * 2
+                bg = (15, 23, 42, 185) if s.enabled else (100, 116, 139, 180)
+                draw.rounded_rectangle(
+                    [(cx - tw / 2, cy - th / 2), (cx + tw / 2, cy + th / 2)],
+                    radius=4,
+                    fill=bg,
+                )
+                draw.text((cx - tw / 2 + pad_x, cy - th / 2 + pad_y + 1), tag, fill=(255, 255, 255, 245))
+
+        base = Image.alpha_composite(base, overlay)
+
+    out = io.BytesIO()
+    base.convert("RGB").save(out, format="PNG", optimize=True)
+    return out.getvalue()

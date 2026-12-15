@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import logging
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
@@ -30,12 +31,15 @@ from app.geometry import (
     LabelSpec,
     SheetSpec,
     SplitSpec,
+    compute_auto_size_for_artwork,
     compute_layout,
     generate_calibration_pair,
     generate_plt,
     generate_print_pdf,
+    render_preview_png,
 )
 from app.library import ProjectLibrary
+from app.mcp_server import MCPDispatcher
 from app.printer import (
     MEDIA_SOURCE_LABELS,
     MEDIA_TYPE_LABELS,
@@ -219,6 +223,42 @@ class SaveProjectRequest(BaseModel):
     config: JobRequest
 
 
+class Base64ArtworkRequest(BaseModel):
+    filename: str = "artwork.png"
+    content_base64: str
+
+
+class AutoSizeRequest(BaseModel):
+    art_id: str
+    dpi: float = Field(300.0, ge=36.0, le=2400.0)
+    shape: Optional[str] = None
+    sheet_w: float = Field(13.0, gt=2.0, le=30.0)
+    sheet_h: float = Field(19.0, gt=2.0, le=48.0)
+    top_band: float = Field(1.5, ge=0.0, le=8.0)
+    margin_left: float = Field(0.15, ge=0.0, le=3.0)
+    margin_right: float = Field(0.15, ge=0.0, le=3.0)
+    margin_bottom: float = Field(0.15, ge=0.0, le=3.0)
+    mark_buffer_mm: float = Field(0.5, ge=0.0, le=20.0)
+    mark_length_mm: float = Field(7.0, ge=4.0, le=15.0)
+    mark_stroke_mm: float = Field(1.0, ge=0.4, le=2.5)
+    bleed: float = Field(0.0, ge=0.0, le=0.5)
+    gap: float = Field(0.06, ge=0.0, le=2.0)
+    corner_radius: float = Field(0.25, ge=0.0, le=6.0)
+    split_mode: str = "none"
+    split_rows: int = Field(1, ge=1, le=6)
+    split_cols: int = Field(1, ge=1, le=6)
+    gutter_in: float = Field(0.25, ge=0.0, le=2.0)
+    box_w: float = Field(14.0, gt=1.0, le=36.0)
+    box_h: float = Field(10.0, gt=1.0, le=36.0)
+    box_clearance: float = Field(0.25, ge=0.0, le=2.0)
+
+
+class PreviewRequest(JobRequest):
+    dpi: int = Field(96, ge=36, le=200)
+    show_overlays: bool = True
+    show_slot_numbers: bool = True
+
+
 def _specs_from_req(req: JobRequest):
     sheet = SheetSpec(
         sheet_w=req.sheet_w,
@@ -394,13 +434,10 @@ def list_artworks():
     ]
 
 
-@app.post("/api/artworks")
-async def upload_artwork(file: UploadFile = File(...)):
-    raw = await file.read()
+def _ingest_artwork_bytes(raw: bytes, filename: str) -> Dict[str, Any]:
     if not raw:
         raise HTTPException(status_code=400, detail="Empty file.")
-    filename = file.filename or "artwork.png"
-    ext = Path(filename).suffix.lower()
+    ext = Path(filename or "artwork.png").suffix.lower()
 
     try:
         if ext in (".pdf", ".ai"):
@@ -426,7 +463,7 @@ async def upload_artwork(file: UploadFile = File(...)):
     suggested_shape = _detect_suggested_shape(pil)
     meta = {
         "id": art_id,
-        "name": Path(filename).stem,
+        "name": Path(filename or "artwork.png").stem,
         "width": w,
         "height": h,
         "suggested_shape": suggested_shape,
@@ -436,6 +473,24 @@ async def upload_artwork(file: UploadFile = File(...)):
 
     ARTWORKS[art_id] = {**meta, "bytes": img_bytes}
     return {**meta, "url": f"/api/artworks/{art_id}/image"}
+
+
+@app.post("/api/artworks")
+async def upload_artwork(file: UploadFile = File(...)):
+    raw = await file.read()
+    return _ingest_artwork_bytes(raw, file.filename or "artwork.png")
+
+
+@app.post("/api/artworks/base64")
+def upload_artwork_base64(req: Base64ArtworkRequest):
+    b64 = req.content_base64.strip()
+    if "," in b64 and b64.lower().startswith("data:"):
+        b64 = b64.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(b64, validate=False)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid base64 payload: {exc}")
+    return _ingest_artwork_bytes(raw, req.filename)
 
 
 @app.get("/api/artworks/{art_id}/image")
@@ -521,6 +576,94 @@ def preview_layout(req: JobRequest):
             for s in layout.slots
         ],
     }
+
+
+@app.post("/api/layout/auto-size")
+def auto_size_layout(req: AutoSizeRequest):
+    art = ARTWORKS.get(req.art_id)
+    if not art:
+        raise HTTPException(status_code=404, detail=f"Artwork '{req.art_id}' not found.")
+    sheet = SheetSpec(
+        sheet_w=req.sheet_w,
+        sheet_h=req.sheet_h,
+        top_band=req.top_band,
+        margin_left=req.margin_left,
+        margin_right=req.margin_right,
+        margin_bottom=req.margin_bottom,
+        mark_buffer_mm=req.mark_buffer_mm,
+        mark_length_mm=req.mark_length_mm,
+        mark_stroke_mm=req.mark_stroke_mm,
+    )
+    sized = compute_auto_size_for_artwork(
+        width_px=int(art["width"]),
+        height_px=int(art["height"]),
+        suggested_shape=str(art.get("suggested_shape", "rect")),
+        sheet=sheet,
+        bleed=req.bleed,
+        dpi=req.dpi,
+        shape_override=req.shape,
+    )
+    job_req = JobRequest(
+        job_name=str(art["name"]),
+        sheet_w=req.sheet_w,
+        sheet_h=req.sheet_h,
+        top_band=req.top_band,
+        margin_left=req.margin_left,
+        margin_right=req.margin_right,
+        margin_bottom=req.margin_bottom,
+        mark_buffer_mm=req.mark_buffer_mm,
+        mark_length_mm=req.mark_length_mm,
+        mark_stroke_mm=req.mark_stroke_mm,
+        split_mode=req.split_mode,
+        split_rows=req.split_rows,
+        split_cols=req.split_cols,
+        gutter_in=req.gutter_in,
+        box_w=req.box_w,
+        box_h=req.box_h,
+        box_clearance=req.box_clearance,
+        shape=str(sized["shape"]),
+        width=float(sized["width"]),
+        height=float(sized["height"]),
+        corner_radius=req.corner_radius,
+        bleed=req.bleed,
+        gap=req.gap,
+        pack_mode="auto",
+        default_art_id=req.art_id,
+    )
+    layout_data = preview_layout(job_req)
+    return {
+        "art_id": req.art_id,
+        "art_name": art["name"],
+        "art_px": {"width": art["width"], "height": art["height"]},
+        "sizing": sized,
+        "recommended_config": job_req.model_dump(),
+        "layout": layout_data,
+    }
+
+
+@app.post("/api/preview/png")
+def export_preview_png(req: PreviewRequest):
+    sheet, split, label, cal, layout = _specs_from_req(req)
+    png_bytes = render_preview_png(
+        sheet=sheet,
+        label=label,
+        layout=layout,
+        artworks=_merged_artworks(req),
+        show_cut_lines=req.show_cut_lines,
+        draw_trim_ticks=split.trim_ticks,
+        show_overlays=req.show_overlays,
+        show_slot_numbers=req.show_slot_numbers,
+        dpi=req.dpi,
+    )
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={
+            "X-PXL-Active-Labels": str(sum(1 for s in layout.slots if s.enabled)),
+            "X-PXL-Pack-Mode": layout.mode_used,
+            "X-PXL-Mark-Box": f"{layout.mark_w:.3f}x{layout.mark_h:.3f}",
+        },
+    )
 
 
 @app.post("/api/export/pdf")
@@ -1179,3 +1322,60 @@ async def send_raw_plt(
         return send_plt_to_romeo(target_ip, target_port, text)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Failed to send to Romeo ({target_ip}:{target_port}): {exc}")
+
+
+# --- Native MCP Streamable HTTP Endpoint (/mcp) ---
+
+_HTTP_MCP = MCPDispatcher(remote_url=None, allow_local_fs=False)
+
+
+@app.post("/mcp")
+async def mcp_http_post(request: Request):
+    """Streamable HTTP MCP JSON-RPC 2.0 endpoint for remote LLM agents."""
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        return JSONResponse(
+            status_code=400,
+            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Invalid JSON: {exc}"}},
+        )
+
+    session_id = request.headers.get("mcp-session-id") or uuid.uuid4().hex
+    headers = {"Mcp-Session-Id": session_id}
+
+    if isinstance(payload, list):
+        replies = [r for item in payload if isinstance(item, dict) and (r := _HTTP_MCP.handle_jsonrpc(item)) is not None]
+        if not replies:
+            return Response(status_code=202, headers=headers)
+        return JSONResponse(content=replies, headers=headers)
+
+    if not isinstance(payload, dict):
+        return JSONResponse(
+            status_code=400,
+            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}},
+        )
+
+    reply = _HTTP_MCP.handle_jsonrpc(payload)
+    if reply is None:
+        return Response(status_code=202, headers=headers)
+    return JSONResponse(content=reply, headers=headers)
+
+
+@app.get("/mcp")
+def mcp_http_get():
+    """Return MCP server metadata on GET (this server uses stateless request/response JSON on POST /mcp)."""
+    return JSONResponse(
+        content={
+            "name": "pxl-print-cut",
+            "version": APP_VERSION,
+            "transport": "streamable-http",
+            "endpoint": "/mcp",
+            "docs": "/docs",
+            "openapi": "/openapi.json",
+        }
+    )
+
+
+@app.delete("/mcp")
+def mcp_http_delete():
+    return Response(status_code=204)
