@@ -14,11 +14,12 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
@@ -39,7 +40,7 @@ from app.geometry import (
     render_preview_png,
 )
 from app.library import ProjectLibrary
-from app.mcp_server import MCPDispatcher
+from app.mcp_server import build_http_mcp_app
 from app.printer import (
     MEDIA_SOURCE_LABELS,
     MEDIA_TYPE_LABELS,
@@ -84,7 +85,16 @@ DEFAULT_ROMEO_PORT = int(os.environ.get("ROMEO_DEFAULT_PORT", "8080"))
 DEFAULT_PRINTER_IP = os.environ.get("PRINTER_DEFAULT_IP", "").strip()
 DEFAULT_PRINTER_PORT = int(os.environ.get("PRINTER_DEFAULT_PORT", "631"))
 
-app = FastAPI(title="PXL Print & Cut", version=APP_VERSION)
+_MCP_SERVER, _MCP_HTTP_APP = build_http_mcp_app()
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    async with _MCP_SERVER.session_manager.run():
+        yield
+
+
+app = FastAPI(title="PXL Print & Cut", version=APP_VERSION, lifespan=_app_lifespan)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 logger = logging.getLogger("pxl-print-cut")
@@ -1324,58 +1334,7 @@ async def send_raw_plt(
         raise HTTPException(status_code=502, detail=f"Failed to send to Romeo ({target_ip}:{target_port}): {exc}")
 
 
-# --- Native MCP Streamable HTTP Endpoint (/mcp) ---
-
-_HTTP_MCP = MCPDispatcher(remote_url=None, allow_local_fs=False)
-
-
-@app.post("/mcp")
-async def mcp_http_post(request: Request):
-    """Streamable HTTP MCP JSON-RPC 2.0 endpoint for remote LLM agents."""
-    try:
-        payload = await request.json()
-    except Exception as exc:
-        return JSONResponse(
-            status_code=400,
-            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Invalid JSON: {exc}"}},
-        )
-
-    session_id = request.headers.get("mcp-session-id") or uuid.uuid4().hex
-    headers = {"Mcp-Session-Id": session_id}
-
-    if isinstance(payload, list):
-        replies = [r for item in payload if isinstance(item, dict) and (r := _HTTP_MCP.handle_jsonrpc(item)) is not None]
-        if not replies:
-            return Response(status_code=202, headers=headers)
-        return JSONResponse(content=replies, headers=headers)
-
-    if not isinstance(payload, dict):
-        return JSONResponse(
-            status_code=400,
-            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}},
-        )
-
-    reply = _HTTP_MCP.handle_jsonrpc(payload)
-    if reply is None:
-        return Response(status_code=202, headers=headers)
-    return JSONResponse(content=reply, headers=headers)
-
-
-@app.get("/mcp")
-def mcp_http_get():
-    """Return MCP server metadata on GET (this server uses stateless request/response JSON on POST /mcp)."""
-    return JSONResponse(
-        content={
-            "name": "pxl-print-cut",
-            "version": APP_VERSION,
-            "transport": "streamable-http",
-            "endpoint": "/mcp",
-            "docs": "/docs",
-            "openapi": "/openapi.json",
-        }
-    )
-
-
-@app.delete("/mcp")
-def mcp_http_delete():
-    return Response(status_code=204)
+# --- Official MCP SDK v2 Streamable HTTP App mounted at /mcp ---
+# Mounted last so explicit FastAPI routes (/, /static, /api/*, /docs) take priority,
+# while POST/GET/DELETE /mcp hit the SDK app directly with zero 307 trailing-slash redirect.
+app.mount("/", _MCP_HTTP_APP)

@@ -4,19 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pxl-print-cut"
-version = "1.3.0"
-description = "Self-hosted & desktop Print & Cut studio for Siser Romeo/Juliet and LAN IPP printers, with REST API, CLI, and MCP server."
+version = "1.4.0"
+description = "Self-hosted & desktop Print & Cut studio for Siser Romeo/Juliet and LAN IPP printers, with REST API, CLI, and official MCP v2 server."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
-  "fastapi>=0.115.0",
-  "uvicorn>=0.32.0",
-  "python-multipart>=0.0.12",
+  "fastapi>=0.168.0",
+  "uvicorn>=0.32.1",
+  "python-multipart>=0.0.20",
   "reportlab>=4.2.5",
   "Pillow>=11.0.0",
   "PyMuPDF>=1.24.14",
+  "pydantic>=2.12.0",
   "zeroconf>=0.136.0",
+  "mcp>=2.3.0",
 ]
 
 [project.scripts]

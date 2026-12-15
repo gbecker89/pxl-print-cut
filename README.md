@@ -27,7 +27,9 @@ Every sheet, label, packing, shipping-split, crop/pan/zoom, slot-mix, calibratio
 
 ### 1. Remote Streamable HTTP MCP (`/mcp`)
 
-Any MCP client that supports remote HTTP MCP (Antigravity, Claude Code, Cursor, OpenAI Agents, etc.) can connect directly to your running container:
+Powered by the official **`mcp>=2.3.0`** Python SDK (`MCPServer`, protocol `2026-07-28` with backward compatibility for `2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05`), featuring typed Pydantic `SheetConfig` schemas, `structuredContent` + `outputSchema`, `ToolAnnotations` (`readOnlyHint` / `destructiveHint`), and live MCP progress notifications while streaming prints.
+
+Any MCP client that supports remote Streamable HTTP MCP (Antigravity, Claude Code, Cursor, OpenAI Agents, etc.) can connect directly to your running container:
 
 ```json
 {
