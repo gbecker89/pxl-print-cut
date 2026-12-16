@@ -215,6 +215,9 @@ class ProjectLibrary:
                 for v in (cfg.get("slot_art_map") or {}).values():
                     if v:
                         ids.add(v)
+                for v in (cfg.get("distribute_art_ids") or []):
+                    if v:
+                        ids.add(v)
             except Exception:
                 pass
         return ids

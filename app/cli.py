@@ -87,6 +87,8 @@ def _add_design_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-trim-ticks", action="store_true", help="Disable edge trimmer ticks on split sheets.")
     p.add_argument("--skip", help="Comma-separated zero-based slot indices to skip (e.g. 0,3,5).")
     p.add_argument("--slot", action="append", default=[], help="Assign slot index to art ID: IDX=ART_ID (repeatable).")
+    p.add_argument("--distribute", help="Comma-separated artwork IDs or local files to evenly distribute across the sheet.")
+    p.add_argument("--distribute-style", choices=["grouped", "alternating"], help="Distribution style: grouped (blocks) or alternating.")
     p.add_argument("--transform", action="append", default=[], help="Framing: ART_ID:fit=cover,zoom=1.2,rot=0,pan=0.1,-0.1 (repeatable).")
     p.add_argument("--cut-lines", action="store_true", help="Draw cyan proofing cut lines on printed PDF.")
     p.add_argument("--scale", help="Cutter calibration scale X,Y (e.g. 1.0,1.0).")
@@ -206,6 +208,19 @@ def _build_job_config(api: _RemoteBackend, ns: argparse.Namespace) -> Dict[str, 
             resolved = _resolve_artwork_arg(api, aid.strip())
             smap[str(int(idx_s.strip()))] = resolved["id"]
         cfg["slot_art_map"] = smap
+    if getattr(ns, "distribute", None):
+        dist_ids = []
+        for item in ns.distribute.split(","):
+            tok = item.strip()
+            if not tok:
+                continue
+            resolved = _resolve_artwork_arg(api, tok)
+            dist_ids.append(resolved["id"])
+        cfg["distribute_art_ids"] = dist_ids
+        if dist_ids and not cfg.get("default_art_id"):
+            cfg["default_art_id"] = dist_ids[0]
+    if getattr(ns, "distribute_style", None):
+        cfg["distribute_style"] = ns.distribute_style
     if getattr(ns, "transform", None):
         tmap = dict(cfg.get("art_transforms") or {})
         for item in ns.transform:

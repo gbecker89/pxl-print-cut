@@ -15,7 +15,7 @@
     } catch {}
   </script>
   <title>PXL Print &amp; Cut</title>
-  <link rel="stylesheet" href="/static/styles.css?v=8">
+  <link rel="stylesheet" href="/static/styles.css?v=9">
 </head>
 <body>
   <header class="topbar">
@@ -71,8 +71,8 @@
 
         <label class="dropzone" id="dropzone" for="fileInput">
           <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,.pdf,.ai" multiple>
-          <span class="dropzone-title">Drop artwork here or click to browse</span>
-          <span class="dropzone-sub">Upload multiple images to mix designs on one sheet</span>
+          <span class="dropzone-title">Drop files here or click to browse (multi-select)</span>
+          <span class="dropzone-sub">Upload 1 or many PNG/JPG/WebP/PDF/.AI files at once</span>
         </label>
 
         <div class="dpi-bar">
@@ -100,6 +100,21 @@
         </div>
 
         <div id="artTray" class="art-tray" aria-label="Uploaded artworks"></div>
+
+        <div id="artTrayBar" class="art-tray-bar hidden">
+          <div class="btn-row tray-row">
+            <button type="button" id="btnSelectAllArts" class="btn btn-ghost btn-xs">Select All</button>
+            <button type="button" id="btnClearArtSel" class="btn btn-ghost btn-xs">Clear Sel</button>
+            <button type="button" id="btnClearTray" class="btn btn-ghost btn-xs tray-clear-btn" title="Remove all artworks from tray (saved Library projects stay safe)">Clear Tray</button>
+          </div>
+          <div id="artDistributeBar" class="art-distribute-bar hidden">
+            <div class="btn-row">
+              <button type="button" id="btnDistributeGrouped" class="btn btn-secondary btn-xs" title="Evenly distribute selected artworks in grouped blocks">Distribute Evenly</button>
+              <button type="button" id="btnDistributeAlt" class="btn btn-ghost btn-xs" title="Evenly distribute selected artworks alternating slot-by-slot">Alternating</button>
+            </div>
+            <div id="artDistributeSummary" class="art-size-hint"></div>
+          </div>
+        </div>
 
         <div id="artControls" class="art-controls hidden">
           <div class="crop-row">
@@ -682,6 +697,6 @@
   <iframe id="browserPrintFrame" class="hidden" title="Browser Print Frame"></iframe>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

@@ -3,6 +3,9 @@
 const state = {
   artworks: [],
   activeArtId: null,
+  selectedArtIds: new Set(),
+  distributeEnabled: false,
+  distributeStyle: "grouped", // "grouped" | "alternating"
   artTransforms: {}, // { [artId]: { fit, zoom, rotation, pan_x, pan_y } }
   disabledIndices: new Set(),
   slotArtMap: {},
@@ -142,6 +145,8 @@ function getPayload() {
     disabled_indices: Array.from(state.disabledIndices),
     slot_art_map: state.slotArtMap,
     default_art_id: state.activeArtId,
+    distribute_art_ids: state.distributeEnabled ? getOrderedSelectedArtIds() : [],
+    distribute_style: state.distributeStyle,
     art_transforms: state.artTransforms,
     show_cut_lines: $("showCutLinesPdf").checked,
     scale_x: (parseFloat($("scaleX").value) || 100) / 100.0,
@@ -182,6 +187,7 @@ async function fetchLayout() {
     state.layout = await res.json();
     updatePackPills();
     updateMeta();
+    renderArtTray();
     drawSheet();
   } catch (err) {
     console.error("Layout error:", err);
@@ -707,38 +713,116 @@ function hitTestSlot(evt) {
   return -1;
 }
 
+function getOrderedSelectedArtIds() {
+  return state.artworks.filter((a) => state.selectedArtIds.has(a.id)).map((a) => a.id);
+}
+
+function syncDistributeUI() {
+  const trayBar = $("artTrayBar");
+  const distBar = $("artDistributeBar");
+  const btnGrouped = $("btnDistributeGrouped");
+  const btnAlt = $("btnDistributeAlt");
+  const summary = $("artDistributeSummary");
+  if (!trayBar || !distBar) return;
+
+  trayBar.classList.toggle("hidden", state.artworks.length === 0);
+  distBar.classList.toggle("hidden", state.artworks.length < 2);
+
+  const selIds = getOrderedSelectedArtIds();
+  const selCount = selIds.length;
+  btnGrouped.textContent = selCount >= 2 ? `Distribute Evenly (${selCount})` : "Distribute Evenly";
+  btnAlt.textContent = selCount >= 2 ? `Alternating (${selCount})` : "Alternating";
+  btnGrouped.classList.toggle("active", state.distributeEnabled && state.distributeStyle === "grouped" && selCount >= 2);
+  btnAlt.classList.toggle("active", state.distributeEnabled && state.distributeStyle === "alternating" && selCount >= 2);
+
+  if (state.distributeEnabled && selCount >= 2) {
+    const counts = state.layout?.artwork_counts || {};
+    const breakdown = selIds.map((id) => counts[id] || 0).join(" · ");
+    const activeTotal = state.layout?.active_count ?? 0;
+    summary.textContent = activeTotal
+      ? `Distributed (${state.distributeStyle}): ${breakdown} across ${activeTotal} labels`
+      : `${selCount} artworks selected for even distribution`;
+  } else if (selCount >= 2) {
+    summary.textContent = `${selCount} artworks checked — click "Distribute Evenly" to spread across sheet`;
+  } else {
+    summary.textContent = "Check 2+ artworks above (or Cmd+Click) to evenly distribute on one sheet";
+  }
+}
+
 function renderArtTray() {
   const tray = $("artTray");
   tray.innerHTML = "";
+  const counts = state.layout?.artwork_counts || {};
+
   for (const art of state.artworks) {
+    const isSel = state.selectedArtIds.has(art.id);
     const chip = document.createElement("div");
-    chip.className = "art-chip" + (art.id === state.activeArtId ? " active" : "");
-    chip.title = `${art.name} (${art.width}×${art.height}px)`;
+    chip.className =
+      "art-chip" +
+      (isSel ? " selected" : "") +
+      (art.id === state.activeArtId ? " active" : "");
+    chip.title = `${art.name} (${art.width}×${art.height}px) — click to focus, checkbox or Cmd+Click to multi-select`;
+
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.className = "art-chip-check";
+    chk.checked = isSel;
+    chk.title = "Include in multi-artwork distribution";
+    chk.addEventListener("click", (e) => e.stopPropagation());
+    chk.addEventListener("change", () => {
+      if (chk.checked) state.selectedArtIds.add(art.id);
+      else state.selectedArtIds.delete(art.id);
+      const selCount = getOrderedSelectedArtIds().length;
+      if (state.distributeEnabled && selCount < 2) {
+        state.distributeEnabled = false;
+      }
+      renderArtTray();
+      if (state.distributeEnabled || selCount < 2) {
+        state.slotArtMap = {};
+        scheduleLayout(false);
+      }
+    });
+    chip.appendChild(chk);
 
     const img = document.createElement("img");
     img.src = art.url;
     img.alt = art.name;
     chip.appendChild(img);
 
+    const cnt = counts[art.id] || 0;
+    if (cnt > 0 && state.artworks.length > 1) {
+      const badge = document.createElement("span");
+      badge.className = "art-chip-count";
+      badge.textContent = `×${cnt}`;
+      chip.appendChild(badge);
+    }
+
     const del = document.createElement("button");
     del.type = "button";
     del.className = "art-chip-del";
     del.textContent = "×";
-    del.title = "Remove artwork";
+    del.title = "Remove artwork from tray";
     del.addEventListener("click", async (e) => {
       e.stopPropagation();
       const res = await fetch(`/api/artworks/${art.id}`, { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: "Cannot delete artwork" }));
-        showToast(err.detail, 4500);
+        showToast(data.detail || "Cannot remove artwork", 4500);
         return;
       }
       state.artworks = state.artworks.filter((a) => a.id !== art.id);
+      state.selectedArtIds.delete(art.id);
       for (const [k, v] of Object.entries(state.slotArtMap)) {
         if (v === art.id) delete state.slotArtMap[k];
       }
       if (state.activeArtId === art.id) {
         state.activeArtId = state.artworks[0]?.id || null;
+      }
+      if (state.distributeEnabled && getOrderedSelectedArtIds().length < 2) {
+        state.distributeEnabled = false;
+      }
+      if (data.kept_for_library) {
+        showToast(`Removed "${art.name}" from tray (kept in Library for saved project)`);
       }
       syncArtControls();
       renderArtTray();
@@ -746,16 +830,32 @@ function renderArtTray() {
     });
     chip.appendChild(del);
 
-    chip.addEventListener("click", () => {
+    chip.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey) {
+        if (state.selectedArtIds.has(art.id)) state.selectedArtIds.delete(art.id);
+        else state.selectedArtIds.add(art.id);
+        if (state.distributeEnabled && getOrderedSelectedArtIds().length < 2) {
+          state.distributeEnabled = false;
+        }
+        renderArtTray();
+        if (state.distributeEnabled) {
+          state.slotArtMap = {};
+          scheduleLayout(false);
+        }
+        return;
+      }
       state.activeArtId = art.id;
       syncArtControls();
       renderArtTray();
-      scheduleLayout(false);
+      if (!state.distributeEnabled) {
+        scheduleLayout(false);
+      }
     });
 
     tray.appendChild(chip);
   }
   syncArtControls();
+  syncDistributeUI();
 }
 
 function getArtworkDpi() {
@@ -894,37 +994,76 @@ function syncArtControls() {
   drawCropPreview();
 }
 
-async function uploadFiles(files) {
-  let lastArt = null;
+async function uploadFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  if (files.length > 1) {
+    showToast(`Uploading ${files.length} files…`, 4000);
+  }
+
+  const fd = new FormData();
   for (const file of files) {
-    const fd = new FormData();
-    fd.append("file", file);
-    const res = await fetch("/api/artworks", { method: "POST", body: fd });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: "Upload failed" }));
-      showToast(`Upload failed: ${err.detail}`);
-      continue;
-    }
-    const art = await res.json();
+    fd.append("files", file);
+  }
+  const res = await fetch("/api/artworks/batch", { method: "POST", body: fd });
+  const data = await res.json().catch(() => ({ detail: "Upload failed" }));
+  if (!res.ok) {
+    showToast(`Upload failed: ${data.detail || "Error"}`, 5000);
+    return;
+  }
+
+  const uploaded = data.uploaded || [];
+  if (data.errors?.length) {
+    showToast(`${data.errors.length} file(s) skipped: ${data.errors[0].error}`, 5000);
+  }
+  if (!uploaded.length) return;
+
+  const addedIds = [];
+  for (const art of uploaded) {
     const img = new Image();
     img.onload = () => drawSheet();
     img.src = art.url;
     art.img = img;
     state.artworks.push(art);
-    state.activeArtId = art.id;
     state.artTransforms[art.id] = { fit: "cover", zoom: 1.0, rotation: 0, pan_x: 0, pan_y: 0 };
-    lastArt = art;
-    const curName = $("jobName").value.trim();
-    if (!curName || curName === "labels" || curName === state.lastAutoJobName) {
-      $("jobName").value = art.name;
-      state.lastAutoJobName = art.name;
+    addedIds.push(art.id);
+  }
+
+  const firstNew = uploaded[0];
+  const lastNew = uploaded[uploaded.length - 1];
+  state.activeArtId = lastNew.id;
+
+  const curName = $("jobName").value.trim();
+  if (!curName || curName === "labels" || curName === state.lastAutoJobName) {
+    const nextName = uploaded.length > 1 ? `${firstNew.name}_mix_${uploaded.length}` : lastNew.name;
+    $("jobName").value = nextName;
+    state.lastAutoJobName = nextName;
+  }
+
+  if (uploaded.length >= 2) {
+    // Bulk upload: select all newly uploaded files & evenly distribute across sheet!
+    state.selectedArtIds = new Set(addedIds);
+    state.distributeEnabled = true;
+    state.distributeStyle = "grouped";
+    state.slotArtMap = {};
+  } else {
+    state.selectedArtIds.add(lastNew.id);
+    if (!state.distributeEnabled) {
+      state.slotArtMap = {};
     }
   }
+
   renderArtTray();
-  if (lastArt && $("autoSizeDpi")?.checked) {
-    applyArtworkDpiSize(lastArt, { notify: true, resetSlots: files.length === 1 });
+  if ($("autoSizeDpi")?.checked) {
+    applyArtworkDpiSize(firstNew, { notify: uploaded.length === 1, resetSlots: true });
+    if (uploaded.length >= 2) {
+      showToast(`Uploaded ${uploaded.length} files · auto-sized @ ${getArtworkDpi()} DPI & evenly distributed!`, 4800);
+    }
   } else {
     scheduleLayout(false);
+    if (uploaded.length >= 2) {
+      showToast(`Uploaded & evenly distributed ${uploaded.length} files!`, 4200);
+    }
   }
 }
 
@@ -1541,7 +1680,7 @@ async function refreshLibraryData() {
   }
 }
 
-function applyProjectToEditor(proj) {
+async function applyProjectToEditor(proj) {
   const c = proj.config;
   state.currentProject = {
     id: proj.id,
@@ -1550,6 +1689,29 @@ function applyProjectToEditor(proj) {
     tags: proj.tags,
     notes: proj.notes,
   };
+
+  // Ensure any artworks referenced by this saved project (even if previously removed from tray) are loaded
+  const neededIds = new Set();
+  if (c.default_art_id) neededIds.add(c.default_art_id);
+  for (const aid of Object.values(c.slot_art_map || {})) if (aid) neededIds.add(aid);
+  for (const aid of (c.distribute_art_ids || [])) if (aid) neededIds.add(aid);
+  const missing = [...neededIds].filter((id) => !state.artworks.some((a) => a.id === id));
+  if (missing.length) {
+    try {
+      const res = await fetch("/api/artworks?include_hidden=true");
+      if (res.ok) {
+        const allArts = await res.json();
+        for (const a of allArts) {
+          if (neededIds.has(a.id) && !state.artworks.some((x) => x.id === a.id)) {
+            const img = new Image();
+            img.onload = () => drawSheet();
+            img.src = a.url;
+            state.artworks.push({ ...a, img });
+          }
+        }
+      }
+    } catch {}
+  }
 
   $("jobName").value = c.job_name || proj.name;
   $("sheetW").value = c.sheet_w ?? 13;
@@ -1606,6 +1768,14 @@ function applyProjectToEditor(proj) {
   state.disabledIndices = new Set(c.disabled_indices || []);
   state.slotArtMap = { ...(c.slot_art_map || {}) };
   state.artTransforms = { ...(c.art_transforms || {}) };
+  const distIds = (c.distribute_art_ids || []).filter((id) => state.artworks.some((a) => a.id === id));
+  if (distIds.length >= 2) {
+    state.selectedArtIds = new Set(distIds);
+    state.distributeEnabled = true;
+    state.distributeStyle = c.distribute_style === "alternating" ? "alternating" : "grouped";
+  } else {
+    state.distributeEnabled = false;
+  }
   if (c.default_art_id && state.artworks.some((a) => a.id === c.default_art_id)) {
     state.activeArtId = c.default_art_id;
   }
@@ -1897,12 +2067,13 @@ function bindEvents() {
     btn.addEventListener("click", () => applyTheme(getStoredScheme(), btn.dataset.palette));
   });
 
-  // Dropzone
+  // Dropzone (snapshot FileList BEFORE resetting input.value so bulk selection isn't emptied!)
   const dz = $("dropzone");
   const fi = $("fileInput");
   fi.addEventListener("change", (e) => {
-    if (e.target.files?.length) uploadFiles(e.target.files);
+    const picked = Array.from(e.target.files || []);
     fi.value = "";
+    if (picked.length) uploadFiles(picked);
   });
   dz.addEventListener("dragover", (e) => {
     e.preventDefault();
@@ -1912,8 +2083,67 @@ function bindEvents() {
   dz.addEventListener("drop", (e) => {
     e.preventDefault();
     dz.classList.remove("dragover");
-    if (e.dataTransfer.files?.length) uploadFiles(e.dataTransfer.files);
+    const dropped = Array.from(e.dataTransfer.files || []);
+    if (dropped.length) uploadFiles(dropped);
   });
+
+  // Artwork tray selection, clear tray, and even multi-artwork distribution
+  $("btnSelectAllArts").addEventListener("click", () => {
+    state.selectedArtIds = new Set(state.artworks.map((a) => a.id));
+    renderArtTray();
+    if (state.distributeEnabled && getOrderedSelectedArtIds().length >= 2) {
+      state.slotArtMap = {};
+      scheduleLayout(false);
+    }
+  });
+  $("btnClearArtSel").addEventListener("click", () => {
+    state.selectedArtIds.clear();
+    state.distributeEnabled = false;
+    renderArtTray();
+    scheduleLayout(false);
+  });
+  $("btnClearTray").addEventListener("click", async () => {
+    if (!state.artworks.length) return;
+    const res = await fetch("/api/artworks/clear-tray", { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast("Could not clear tray");
+      return;
+    }
+    state.artworks = [];
+    state.activeArtId = null;
+    state.selectedArtIds.clear();
+    state.distributeEnabled = false;
+    state.slotArtMap = {};
+    renderArtTray();
+    scheduleLayout(false);
+    const note = data.kept_for_library
+      ? `Cleared tray (${data.deleted} deleted, ${data.kept_for_library} kept in Library)`
+      : `Cleared tray (${data.deleted} removed)`;
+    showToast(note);
+  });
+
+  const applyDistribute = (style) => {
+    let selIds = getOrderedSelectedArtIds();
+    if (selIds.length < 2) {
+      // Helpful default: if user clicked Distribute without checking boxes yet, select all tray artworks!
+      if (state.artworks.length >= 2) {
+        state.selectedArtIds = new Set(state.artworks.map((a) => a.id));
+        selIds = getOrderedSelectedArtIds();
+      } else {
+        showToast("Upload at least 2 artworks to evenly distribute on a sheet.");
+        return;
+      }
+    }
+    state.distributeEnabled = true;
+    state.distributeStyle = style;
+    state.slotArtMap = {};
+    renderArtTray();
+    scheduleLayout(false);
+    showToast(`Evenly distributed ${selIds.length} artworks (${style}) across sheet!`);
+  };
+  $("btnDistributeGrouped").addEventListener("click", () => applyDistribute("grouped"));
+  $("btnDistributeAlt").addEventListener("click", () => applyDistribute("alternating"));
 
   // Artwork DPI selector & Size & Max button
   $("artworkDpiSelect").addEventListener("change", () => {
@@ -2022,7 +2252,9 @@ function bindEvents() {
   });
   $("btnScanLan").addEventListener("click", scanLanDevices);
   $("btnApplyAll").addEventListener("click", () => {
+    state.distributeEnabled = false;
     state.slotArtMap = {};
+    renderArtTray();
     scheduleLayout(false);
     showToast("Applied active image to all slots");
   });

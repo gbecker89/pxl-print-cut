@@ -98,6 +98,14 @@ class SheetConfig(BaseModel):
     default_art_id: Optional[str] = Field(
         None, description="Default artwork ID for all slots not overridden in slot_art_map."
     )
+    distribute_art_ids: List[str] = Field(
+        default_factory=list,
+        description="List of artwork IDs to evenly distribute across all active slots on the sheet (e.g. 3 IDs across 21 slots -> 7 each).",
+    )
+    distribute_style: Literal["grouped", "alternating"] = Field(
+        "grouped",
+        description="Multi-artwork distribution pattern: 'grouped' (contiguous top-to-bottom blocks per artwork) or 'alternating' (round-robin).",
+    )
     art_transforms: Dict[str, ArtTransformConfig] = Field(
         default_factory=dict, description="Per-artwork framing/crop settings keyed by artwork ID."
     )

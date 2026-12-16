@@ -464,6 +464,8 @@ def compute_layout(
     slot_art_map: Optional[Dict[int, str]] = None,
     default_art_id: Optional[str] = None,
     split: Optional[SplitSpec] = None,
+    distribute_art_ids: Optional[List[str]] = None,
+    distribute_style: str = "grouped",
 ) -> LayoutResult:
     """Compute optimal label placement (across 1 or more split panels) and exact L-mark box."""
     split = split or SplitSpec()
@@ -547,6 +549,30 @@ def compute_layout(
                 )
             )
             idx += 1
+
+    # Even multi-artwork distribution across active slots (explicit slot_art_map overrides still win)
+    dist_ids = [aid for aid in (distribute_art_ids or []) if aid]
+    if dist_ids:
+        enabled_slots = [s for s in slots if s.enabled]
+        # Visual reading order: top-to-bottom, left-to-right (respecting split panels)
+        enabled_slots.sort(key=lambda s: (-s.panel_row, s.panel_col, -round(s.cy, 2), round(s.cx, 2)))
+        n_active = len(enabled_slots)
+        k_arts = len(dist_ids)
+        if n_active > 0 and k_arts > 0:
+            if distribute_style == "alternating":
+                for pos, s in enumerate(enabled_slots):
+                    if s.index not in art_map:
+                        s.art_id = dist_ids[pos % k_arts]
+            else:
+                # Grouped contiguous blocks: base + 1 for first (n % k) artworks, base for the rest
+                base, rem = divmod(n_active, k_arts)
+                cursor = 0
+                for a_idx, aid in enumerate(dist_ids):
+                    quota = base + (1 if a_idx < rem else 0)
+                    for s in enabled_slots[cursor : cursor + quota]:
+                        if s.index not in art_map:
+                            s.art_id = aid
+                    cursor += quota
 
     active_slots = [s for s in slots if s.enabled] or slots
     if active_slots:

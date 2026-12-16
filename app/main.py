@@ -205,6 +205,8 @@ class JobRequest(BaseModel):
     disabled_indices: List[int] = Field(default_factory=list)
     slot_art_map: Dict[str, str] = Field(default_factory=dict)
     default_art_id: Optional[str] = None
+    distribute_art_ids: List[str] = Field(default_factory=list)
+    distribute_style: str = "grouped"  # "grouped" | "alternating"
     art_transforms: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     show_cut_lines: bool = False
     # Calibration
@@ -316,6 +318,8 @@ def _specs_from_req(req: JobRequest):
         slot_art_map=slot_map,
         default_art_id=req.default_art_id,
         split=split,
+        distribute_art_ids=req.distribute_art_ids,
+        distribute_style=req.distribute_style if req.distribute_style in ("grouped", "alternating") else "grouped",
     )
     return sheet, split, label, cal, layout
 
@@ -430,7 +434,7 @@ def _detect_suggested_shape(pil: Image.Image) -> str:
 
 
 @app.get("/api/artworks")
-def list_artworks():
+def list_artworks(include_hidden: bool = False):
     return [
         {
             "id": a["id"],
@@ -438,9 +442,11 @@ def list_artworks():
             "width": a["width"],
             "height": a["height"],
             "suggested_shape": a.get("suggested_shape", "rect"),
+            "in_tray": a.get("in_tray", True),
             "url": f"/api/artworks/{a['id']}/image",
         }
         for a in ARTWORKS.values()
+        if include_hidden or a.get("in_tray", True)
     ]
 
 
@@ -477,6 +483,7 @@ def _ingest_artwork_bytes(raw: bytes, filename: str) -> Dict[str, Any]:
         "width": w,
         "height": h,
         "suggested_shape": suggested_shape,
+        "in_tray": True,
     }
     (ARTWORK_DIR / f"{art_id}.png").write_bytes(img_bytes)
     (ARTWORK_DIR / f"{art_id}.json").write_text(json.dumps(meta), encoding="utf-8")
@@ -489,6 +496,25 @@ def _ingest_artwork_bytes(raw: bytes, filename: str) -> Dict[str, Any]:
 async def upload_artwork(file: UploadFile = File(...)):
     raw = await file.read()
     return _ingest_artwork_bytes(raw, file.filename or "artwork.png")
+
+
+@app.post("/api/artworks/batch")
+async def upload_artworks_batch(files: List[UploadFile] = File(...)):
+    """Upload multiple artwork files in a single request."""
+    uploaded: List[Dict[str, Any]] = []
+    errors: List[Dict[str, str]] = []
+    for f in files:
+        fname = f.filename or "artwork.png"
+        try:
+            raw = await f.read()
+            uploaded.append(_ingest_artwork_bytes(raw, fname))
+        except HTTPException as exc:
+            errors.append({"filename": fname, "error": str(exc.detail)})
+        except Exception as exc:
+            errors.append({"filename": fname, "error": str(exc)})
+    if not uploaded and errors:
+        raise HTTPException(status_code=400, detail=f"All uploads failed: {errors[0]['error']}")
+    return {"uploaded": uploaded, "errors": errors, "count": len(uploaded)}
 
 
 @app.post("/api/artworks/base64")
@@ -511,20 +537,46 @@ def get_artwork_image(art_id: str):
     return Response(content=art["bytes"], media_type="image/png")  # type: ignore[arg-type]
 
 
-@app.delete("/api/artworks/{art_id}")
-def delete_artwork(art_id: str):
-    if art_id in LIBRARY.referenced_artwork_ids():
-        raise HTTPException(
-            status_code=409,
-            detail="This artwork is used by a saved project in your Library. Delete or update that project first.",
-        )
+def _remove_or_hide_artwork(art_id: str, referenced: Optional[set] = None) -> Dict[str, Any]:
+    ref_ids = referenced if referenced is not None else LIBRARY.referenced_artwork_ids()
+    if art_id in ref_ids:
+        # Keep file on disk so saved Library projects stay intact, but remove it from the active tray
+        art = ARTWORKS.get(art_id)
+        if art is not None:
+            art["in_tray"] = False
+            meta_path = ARTWORK_DIR / f"{art_id}.json"
+            meta = {k: v for k, v in art.items() if k != "bytes"}
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        return {"ok": True, "action": "removed_from_tray", "kept_for_library": True}
     if art_id in ARTWORKS:
         del ARTWORKS[art_id]
     for suffix in (".png", ".json"):
         p = ARTWORK_DIR / f"{art_id}{suffix}"
         if p.exists():
             p.unlink()
-    return {"ok": True}
+    return {"ok": True, "action": "deleted", "kept_for_library": False}
+
+
+@app.post("/api/artworks/clear-tray")
+def clear_artwork_tray():
+    """Remove all artworks from the active workspace tray (deleting unreferenced ones, keeping Library-used ones on disk)."""
+    ref_ids = LIBRARY.referenced_artwork_ids()
+    deleted = 0
+    hidden = 0
+    for art_id in list(ARTWORKS.keys()):
+        if not ARTWORKS[art_id].get("in_tray", True):
+            continue
+        res = _remove_or_hide_artwork(art_id, referenced=ref_ids)
+        if res["action"] == "deleted":
+            deleted += 1
+        else:
+            hidden += 1
+    return {"ok": True, "deleted": deleted, "kept_for_library": hidden}
+
+
+@app.delete("/api/artworks/{art_id}")
+def delete_artwork(art_id: str):
+    return _remove_or_hide_artwork(art_id)
 
 
 @app.post("/api/layout")
@@ -533,11 +585,16 @@ def preview_layout(req: JobRequest):
     tb_h = int(round(layout.mark_h * HPGL_PER_IN * cal.scale_y))
     tb_w = int(round(layout.mark_w * HPGL_PER_IN * cal.scale_x))
     sr = layout.split
+    art_counts: Dict[str, int] = {}
+    for s in layout.slots:
+        if s.enabled and s.art_id:
+            art_counts[s.art_id] = art_counts.get(s.art_id, 0) + 1
     return {
         "mode_used": layout.mode_used,
         "candidates": layout.candidates,
         "active_count": sum(1 for s in layout.slots if s.enabled),
         "total_count": len(layout.slots),
+        "artwork_counts": art_counts,
         "marks": {
             "left": round(layout.mark_left, 4),
             "bottom": round(layout.mark_bottom, 4),
