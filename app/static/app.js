@@ -995,20 +995,32 @@ function syncArtControls() {
 }
 
 async function uploadFiles(fileList) {
-  const files = Array.from(fileList || []);
-  if (!files.length) return;
-  if (files.length > 1) {
-    showToast(`Uploading ${files.length} files…`, 4000);
+  const files = Array.from(fileList || []).filter((f) => f && f.size > 0);
+  if (!files.length) {
+    showToast("No readable file found — try clicking the dropzone to pick the file.", 4500);
+    return;
   }
+  showToast(
+    files.length > 1 ? `Uploading ${files.length} files…` : `Uploading ${files[0].name}…`,
+    4000
+  );
 
-  const fd = new FormData();
-  for (const file of files) {
-    fd.append("files", file);
+  let res;
+  let data;
+  try {
+    const fd = new FormData();
+    for (const file of files) {
+      fd.append("files", file, file.name);
+    }
+    res = await fetch("/api/artworks/batch", { method: "POST", body: fd });
+    data = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+  } catch (err) {
+    console.error("Upload error:", err);
+    showToast(`Upload failed: ${err?.message || err}`, 7000);
+    return;
   }
-  const res = await fetch("/api/artworks/batch", { method: "POST", body: fd });
-  const data = await res.json().catch(() => ({ detail: "Upload failed" }));
   if (!res.ok) {
-    showToast(`Upload failed: ${data.detail || "Error"}`, 5000);
+    showToast(`Upload failed: ${data.detail || "Error"}`, 6000);
     return;
   }
 
@@ -2067,13 +2079,28 @@ function bindEvents() {
     btn.addEventListener("click", () => applyTheme(getStoredScheme(), btn.dataset.palette));
   });
 
-  // Dropzone (snapshot FileList BEFORE resetting input.value so bulk selection isn't emptied!)
+  // Dropzone & full-window file drop (reset fi.value ONLY in finally AFTER upload completes!)
   const dz = $("dropzone");
   const fi = $("fileInput");
-  fi.addEventListener("change", (e) => {
+  const extractDroppedFiles = (dt) => {
+    if (!dt) return [];
+    if (dt.files && dt.files.length) return Array.from(dt.files);
+    if (dt.items && dt.items.length) {
+      return Array.from(dt.items)
+        .filter((it) => it.kind === "file")
+        .map((it) => it.getAsFile())
+        .filter(Boolean);
+    }
+    return [];
+  };
+  fi.addEventListener("change", async (e) => {
     const picked = Array.from(e.target.files || []);
-    fi.value = "";
-    if (picked.length) uploadFiles(picked);
+    if (!picked.length) return;
+    try {
+      await uploadFiles(picked);
+    } finally {
+      fi.value = "";
+    }
   });
   dz.addEventListener("dragover", (e) => {
     e.preventDefault();
@@ -2082,9 +2109,28 @@ function bindEvents() {
   dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
   dz.addEventListener("drop", (e) => {
     e.preventDefault();
+    e.stopPropagation();
     dz.classList.remove("dragover");
-    const dropped = Array.from(e.dataTransfer.files || []);
+    const dropped = extractDroppedFiles(e.dataTransfer);
     if (dropped.length) uploadFiles(dropped);
+  });
+  // Allow dropping artwork files anywhere on the window (not just inside the small box)
+  window.addEventListener("dragover", (e) => {
+    if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes("Files")) {
+      e.preventDefault();
+      dz.classList.add("dragover");
+    }
+  });
+  window.addEventListener("dragleave", (e) => {
+    if (!e.relatedTarget) dz.classList.remove("dragover");
+  });
+  window.addEventListener("drop", (e) => {
+    if (e.target && e.target.id === "rawPltFile") return;
+    const dropped = extractDroppedFiles(e.dataTransfer);
+    if (!dropped.length) return;
+    e.preventDefault();
+    dz.classList.remove("dragover");
+    uploadFiles(dropped);
   });
 
   // Artwork tray selection, clear tray, and even multi-artwork distribution
