@@ -78,6 +78,9 @@ def _add_design_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--shape", choices=["circle", "oval", "rect", "rounded_rect", "custom"], help="Label cut contour shape.")
     p.add_argument("--kiss-cut-card", action="store_true", help="With --shape custom: print full rectangular card while cutting only inner emblem contour.")
     p.add_argument("--no-card-trim-ticks", action="store_true", help="Disable faint outer card trim ticks in kiss-cut card mode.")
+    p.add_argument("--cut-outer-card", action="store_true", help="Also kiss-cut outer card border so white vinyl webbing peels off cleanly.")
+    p.add_argument("--outer-card-radius", type=float, help="Optional corner radius (in) for outer card cut.")
+    p.add_argument("--outer-card-inset-mm", type=float, help="Optional inward inset (mm) for outer card cut (prevents white edges).")
     p.add_argument("--trace-mode", choices=["auto", "alpha", "light_on_dark", "dark_on_light", "mask"], help="Auto-trace custom contour from --art.")
     p.add_argument("--trace-threshold", type=int, default=120, help="Auto-trace threshold (10-245, default 120).")
     p.add_argument("--trace-offset-mm", type=float, default=-0.3, help="Contour offset in mm (negative insets inside border, default -0.3).")
@@ -176,6 +179,12 @@ def _build_job_config(api: _RemoteBackend, ns: argparse.Namespace) -> Dict[str, 
         cfg["kiss_cut_card"] = True
     if getattr(ns, "no_card_trim_ticks", False):
         cfg["card_trim_ticks"] = False
+    if getattr(ns, "cut_outer_card", False):
+        cfg["cut_outer_card"] = True
+    if getattr(ns, "outer_card_radius", None) is not None:
+        cfg["outer_card_radius"] = ns.outer_card_radius
+    if getattr(ns, "outer_card_inset_mm", None) is not None:
+        cfg["outer_card_inset_mm"] = ns.outer_card_inset_mm
     if getattr(ns, "size", None):
         lw, lh = _parse_pair(ns.size)
         cfg["width"], cfg["height"] = lw, lh

@@ -60,6 +60,9 @@ class LabelSpec:
     art_contours: Dict[str, List[List[Tuple[float, float]]]] = field(default_factory=dict)
     kiss_cut_card: bool = False  # Print full rectangular card while cutting only inner custom contour(s)
     card_trim_ticks: bool = True # Faint sheet-edge trim ticks aligned to card boundaries in kiss-cut card mode
+    cut_outer_card: bool = False # Also kiss-cut outer card rectangle so white webbing peels off cleanly
+    outer_card_radius: float = 0.0    # Optional rounded corner radius for outer card cut (in)
+    outer_card_inset_mm: float = 0.0  # Optional inward inset for outer card cut (mm, prevents white hairline)
 
 
 @dataclass
@@ -730,11 +733,35 @@ def generate_plt(
     cmds: List[str] = ["TID:2;U20,0", "D21,1", "D20,0", "D-9,0"]
 
     active_slots = [s for s in layout.slots if s.enabled]
+    outer_polys_pass2: List[List[Tuple[float, float]]] = []
+    inset_in = max(0.0, label.outer_card_inset_mm / MM_PER_IN)
+
+    def emit_poly(poly: List[Tuple[float, float]]) -> None:
+        p = _apply_overcut(poly, overcut_in)
+        if not p:
+            return
+        px0, py0 = to_hpgl(*p[0])
+        cmds.append(f"U{px0},{py0}")
+        last = (px0, py0)
+        for pt in p[1:]:
+            px, py = to_hpgl(*pt)
+            if (px, py) != last:
+                cmds.append(f"D{px},{py}")
+                last = (px, py)
+
+    # Pass 1: Cut all inner custom contours (or standard shapes) first while vinyl is fully anchored
     for slot in active_slots:
         if label.shape == "custom":
             polys = _slot_custom_contours_in(slot, label)
             if not polys:
                 polys = [_sample_shape_points("rect", slot.cx, slot.cy, slot.w, slot.h, 0.0)]
+            if label.kiss_cut_card and label.cut_outer_card:
+                ow = max(0.1, slot.w - 2.0 * inset_in)
+                oh = max(0.1, slot.h - 2.0 * inset_in)
+                oshape: ShapeType = "rounded_rect" if label.outer_card_radius > 1e-4 else "rect"
+                outer_polys_pass2.append(
+                    _sample_shape_points(oshape, slot.cx, slot.cy, ow, oh, label.outer_card_radius)
+                )
         else:
             polys = [
                 _sample_shape_points(
@@ -743,17 +770,11 @@ def generate_plt(
             ]
 
         for poly in polys:
-            poly = _apply_overcut(poly, overcut_in)
-            if not poly:
-                continue
-            px0, py0 = to_hpgl(*poly[0])
-            cmds.append(f"U{px0},{py0}")
-            last = (px0, py0)
-            for pt in poly[1:]:
-                px, py = to_hpgl(*pt)
-                if (px, py) != last:
-                    cmds.append(f"D{px},{py}")
-                    last = (px, py)
+            emit_poly(poly)
+
+    # Pass 2: Cut outer card borders last so white webbing peels off cleanly without shifting inner cuts
+    for opoly in outer_polys_pass2:
+        emit_poly(opoly)
 
     line2 = " ".join(cmds) + " "
     line3 = "TID:0;U0,0 U !PG;!PG;    "
@@ -1052,6 +1073,15 @@ def generate_print_pdf(
                 custom_polys_in=custom_polys if label.shape == "custom" else None,
             )
             c.drawPath(cut_p, stroke=1, fill=0)
+            if label.shape == "custom" and label.kiss_cut_card and label.cut_outer_card:
+                inset_pt = max(0.0, (label.outer_card_inset_mm / MM_PER_IN) * PT_PER_IN)
+                ow_pt = max(2.0, w_pt - 2.0 * inset_pt)
+                oh_pt = max(2.0, h_pt - 2.0 * inset_pt)
+                oshape: ShapeType = "rounded_rect" if label.outer_card_radius > 1e-4 else "rect"
+                outer_p = _clip_shape_path(
+                    c, oshape, cx_pt, cy_pt, ow_pt, oh_pt, label.outer_card_radius * PT_PER_IN
+                )
+                c.drawPath(outer_p, stroke=1, fill=0)
             c.restoreState()
 
     if draw_trim_ticks:

@@ -105,6 +105,16 @@ class SheetConfig(BaseModel):
         True,
         description="Draw faint sheet-edge trimmer ticks aligned to outer card edges in kiss_cut_card mode.",
     )
+    cut_outer_card: bool = Field(
+        False,
+        description="When true with kiss_cut_card=True, also kiss-cuts the outer rectangular card border (after inner emblems) so the white vinyl webbing peels off cleanly.",
+    )
+    outer_card_radius: float = Field(
+        0.0, ge=0.0, le=2.0, description="Optional rounded corner radius in inches for the outer card border cut."
+    )
+    outer_card_inset_mm: float = Field(
+        0.0, ge=0.0, le=5.0, description="Optional inward inset in mm for the outer card border cut so dark card artwork bleeds cleanly past the cut."
+    )
     # Slots & artwork transforms
     disabled_indices: List[int] = Field(
         default_factory=list, description="Zero-based slot indices to skip (neither printed nor cut)."

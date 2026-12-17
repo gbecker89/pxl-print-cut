@@ -149,6 +149,9 @@ function getPayload() {
     art_contours: state.artContours,
     kiss_cut_card: Boolean($("kissCutCard")?.checked),
     card_trim_ticks: Boolean($("cardTrimTicks")?.checked),
+    cut_outer_card: Boolean($("cutOuterCard")?.checked),
+    outer_card_radius: parseFloat($("outerCardRadius")?.value) || 0.0,
+    outer_card_inset_mm: parseFloat($("outerCardInsetMm")?.value) || 0.0,
     disabled_indices: Array.from(state.disabledIndices),
     slot_art_map: state.slotArtMap,
     default_art_id: state.activeArtId,
@@ -604,14 +607,26 @@ function drawSheet() {
       ctx.restore();
     }
 
-    // In Kiss-Cut Card mode, draw subtle dashed outer card edge + solid cyan inner emblem cut line
+    // In Kiss-Cut Card mode, draw either solid cyan outer card cut line (when weeding webbing) or subtle dashed card edge
     if (payload.shape === "custom" && payload.kiss_cut_card) {
       ctx.save();
-      ctx.strokeStyle = "rgba(148, 163, 184, 0.65)";
-      ctx.lineWidth = 0.8;
-      ctx.setLineDash([3, 3]);
-      ctx.strokeRect(cx - w / 2, cy - h / 2, w, h);
-      ctx.setLineDash([]);
+      if (payload.cut_outer_card) {
+        const insetPx = Math.max(0, (payload.outer_card_inset_mm / 25.4) * pxPerIn);
+        const ow = Math.max(2, w - 2 * insetPx);
+        const oh = Math.max(2, h - 2 * insetPx);
+        const orad = (payload.outer_card_radius || 0) * pxPerIn;
+        const oshape = orad > 0.5 ? "rounded_rect" : "rect";
+        traceShape(ctx, oshape, cx, cy, ow, oh, orad);
+        ctx.strokeStyle = state.hoverSlot === slot.index ? "#f97316" : "#06b6d4";
+        ctx.lineWidth = state.hoverSlot === slot.index ? 2.2 : 1.45;
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.65)";
+        ctx.lineWidth = 0.8;
+        ctx.setLineDash([3, 3]);
+        ctx.strokeRect(cx - w / 2, cy - h / 2, w, h);
+        ctx.setLineDash([]);
+      }
       ctx.restore();
     }
 
@@ -1917,7 +1932,12 @@ async function applyProjectToEditor(proj) {
   state.artContours = { ...(c.art_contours || {}) };
   if ($("kissCutCard")) $("kissCutCard").checked = Boolean(c.kiss_cut_card);
   if ($("cardTrimTicks")) $("cardTrimTicks").checked = c.card_trim_ticks !== false;
+  if ($("cutOuterCard")) $("cutOuterCard").checked = Boolean(c.cut_outer_card);
+  if ($("outerCardRadius")) $("outerCardRadius").value = c.outer_card_radius ?? 0;
+  if ($("outerCardInsetMm")) $("outerCardInsetMm").value = c.outer_card_inset_mm ?? 0.2;
   $("cardTrimTicksWrap")?.classList.toggle("hidden", !Boolean(c.kiss_cut_card));
+  $("cutOuterCardWrap")?.classList.toggle("hidden", !Boolean(c.kiss_cut_card));
+  $("outerCardOpts")?.classList.toggle("hidden", !(Boolean(c.kiss_cut_card) && Boolean(c.cut_outer_card)));
   $("labelW").value = c.width ?? 3.1;
   $("labelH").value = c.height ?? 3.1;
   $("cornerRadius").value = c.corner_radius ?? 0.25;
@@ -2509,10 +2529,23 @@ function bindEvents() {
   });
 
   // Custom Contour & Kiss-Cut Card controls
+  const syncKissCutSubOpts = () => {
+    const kc = $("kissCutCard").checked;
+    const co = $("cutOuterCard").checked;
+    $("cardTrimTicksWrap").classList.toggle("hidden", !kc);
+    $("cutOuterCardWrap").classList.toggle("hidden", !kc);
+    $("outerCardOpts").classList.toggle("hidden", !(kc && co));
+  };
   $("kissCutCard").addEventListener("change", () => {
-    $("cardTrimTicksWrap").classList.toggle("hidden", !$("kissCutCard").checked);
+    syncKissCutSubOpts();
     drawSheet();
   });
+  $("cutOuterCard").addEventListener("change", () => {
+    syncKissCutSubOpts();
+    drawSheet();
+  });
+  $("outerCardRadius").addEventListener("input", () => drawSheet());
+  $("outerCardInsetMm").addEventListener("input", () => drawSheet());
   $("cardTrimTicks").addEventListener("change", () => drawSheet());
   $("traceMode").addEventListener("change", () => scheduleLiveRetrace());
   $("traceThreshold").addEventListener("input", () => {

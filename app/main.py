@@ -210,6 +210,9 @@ class JobRequest(BaseModel):
     art_contours: Dict[str, List[List[List[float]]]] = Field(default_factory=dict)
     kiss_cut_card: bool = False
     card_trim_ticks: bool = True
+    cut_outer_card: bool = False
+    outer_card_radius: float = Field(0.0, ge=0.0, le=2.0)
+    outer_card_inset_mm: float = Field(0.0, ge=0.0, le=5.0)
     # Slots & artworks
     disabled_indices: List[int] = Field(default_factory=list)
     slot_art_map: Dict[str, str] = Field(default_factory=dict)
@@ -334,6 +337,9 @@ def _specs_from_req(req: JobRequest):
         art_contours={aid: _norm_loops(loops) for aid, loops in (req.art_contours or {}).items()},
         kiss_cut_card=req.kiss_cut_card,
         card_trim_ticks=req.card_trim_ticks,
+        cut_outer_card=req.cut_outer_card,
+        outer_card_radius=req.outer_card_radius,
+        outer_card_inset_mm=req.outer_card_inset_mm,
     )
     cal = CalibrationSpec(
         scale_x=req.scale_x,
