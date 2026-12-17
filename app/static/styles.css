@@ -560,6 +560,23 @@ input[type="text"].job-name-input {
   color: #ffffff;
 }
 
+/* Custom Contour / Kiss-Cut Card box */
+.contour-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+  padding: 0.55rem 0.62rem;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--step-shape) 8%, var(--surface-2));
+  border: 1px solid color-mix(in srgb, var(--step-shape) 35%, var(--border));
+}
+
+.contour-upload-btn {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+
 .art-controls {
   display: flex;
   flex-direction: column;

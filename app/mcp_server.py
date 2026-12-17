@@ -77,7 +77,9 @@ class SheetConfig(BaseModel):
     box_clearance: float = Field(0.25, ge=0.0, le=2.0, description="Target shipping box clearance allowance in inches.")
     trim_ticks: bool = Field(True, description="Draw faint edge trimmer ticks along split lines on printed PDF.")
     # Label shape & packing
-    shape: Literal["circle", "oval", "rect", "rounded_rect"] = Field("circle", description="Cut contour shape.")
+    shape: Literal["circle", "oval", "rect", "rounded_rect", "custom"] = Field(
+        "circle", description="Cut contour shape ('custom' uses custom_contours / art_contours)."
+    )
     width: float = Field(3.1, gt=0.25, le=24.0, description="Label width (or diameter for circle) in inches.")
     height: float = Field(3.1, gt=0.25, le=24.0, description="Label height in inches (ignored for circle).")
     corner_radius: float = Field(0.25, ge=0.0, le=6.0, description="Corner radius in inches for rounded_rect.")
@@ -86,6 +88,22 @@ class SheetConfig(BaseModel):
     pack_mode: Literal["auto", "grid", "grid_rot", "hex_h", "hex_v"] = Field(
         "auto",
         description="Packing strategy: 'auto' (max yield), 'grid', 'grid_rot' (90 deg), 'hex_h' (hex rows), 'hex_v' (hex cols).",
+    )
+    custom_contours: List[List[List[float]]] = Field(
+        default_factory=list,
+        description="Closed normalized custom cut contour loop(s) [[x, y], ...] in [0..1, 0..1] (bottom-left origin) when shape='custom'.",
+    )
+    art_contours: Dict[str, List[List[List[float]]]] = Field(
+        default_factory=dict,
+        description="Optional per-artwork custom cut contour loops keyed by artwork ID (for sheets with multiple different custom emblems).",
+    )
+    kiss_cut_card: bool = Field(
+        False,
+        description="When true with shape='custom', prints the entire rectangular card unclipped while cutting only the inner custom emblem contour(s).",
+    )
+    card_trim_ticks: bool = Field(
+        True,
+        description="Draw faint sheet-edge trimmer ticks aligned to outer card edges in kiss_cut_card mode.",
     )
     # Slots & artwork transforms
     disabled_indices: List[int] = Field(
@@ -256,6 +274,12 @@ class _StudioBackend:
             return self.remote.json_req("POST", "/api/layout/auto-size", payload)
         m = self._direct()
         return m.auto_size_layout(m.AutoSizeRequest(**payload))
+
+    def trace_contour(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self.remote:
+            return self.remote.json_req("POST", "/api/contour/trace", payload)
+        m = self._direct()
+        return m.trace_artwork_contour(m.TraceContourRequest(**payload))
 
     def plan_layout(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
         if self.remote:
@@ -539,6 +563,30 @@ def build_mcp_server(
         if shape is not None:
             payload["shape"] = shape
         return await anyio.to_thread.run_sync(backend.auto_size, payload)
+
+    @mcp.tool(title="Trace Custom Contour", annotations=_ANN_READ_LOCAL)
+    async def trace_contour(
+        art_id: str,
+        mode: Literal["auto", "alpha", "light_on_dark", "dark_on_light", "mask"] = "auto",
+        threshold: int = 120,
+        offset_mm: float = -0.3,
+        smoothing: float = 1.0,
+        label_w_in: float = 4.0,
+        label_h_in: float = 4.5,
+        keep_all_islands: bool = False,
+    ) -> Dict[str, Any]:
+        """Auto-trace custom emblem cut contour(s) from an uploaded artwork (transparent PNG or flattened sticker card). Pass the returned `contours` into SheetConfig(shape='custom', custom_contours=..., kiss_cut_card=True)."""
+        payload = {
+            "art_id": art_id,
+            "mode": mode,
+            "threshold": threshold,
+            "offset_mm": offset_mm,
+            "smoothing": smoothing,
+            "label_w_in": label_w_in,
+            "label_h_in": label_h_in,
+            "keep_all_islands": keep_all_islands,
+        }
+        return await anyio.to_thread.run_sync(backend.trace_contour, payload)
 
     @mcp.tool(title="Plan Sheet Layout", annotations=_ANN_READ_LOCAL)
     async def plan_layout(config: SheetConfig) -> Dict[str, Any]:

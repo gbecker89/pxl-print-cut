@@ -16,7 +16,7 @@ PT_PER_IN = 72.0
 MM_PER_IN = 25.4
 HPGL_PER_IN = 1016.0  # 40 units/mm * 25.4 mm/in
 
-ShapeType = Literal["circle", "oval", "rect", "rounded_rect"]
+ShapeType = Literal["circle", "oval", "rect", "rounded_rect", "custom"]
 PackMode = Literal["auto", "grid", "grid_rot", "hex_h", "hex_v"]
 SplitMode = Literal["none", "manual", "box"]
 
@@ -56,6 +56,10 @@ class LabelSpec:
     bleed: float = 0.0           # Bleed outside cut line (in)
     gap: float = 0.06            # Minimum gap between finished cut lines (in)
     pack_mode: PackMode = "auto"
+    custom_contours: List[List[Tuple[float, float]]] = field(default_factory=list)
+    art_contours: Dict[str, List[List[Tuple[float, float]]]] = field(default_factory=dict)
+    kiss_cut_card: bool = False  # Print full rectangular card while cutting only inner custom contour(s)
+    card_trim_ticks: bool = True # Faint sheet-edge trim ticks aligned to card boundaries in kiss-cut card mode
 
 
 @dataclass
@@ -672,6 +676,38 @@ def _apply_overcut(pts: List[Tuple[float, float]], overcut_in: float) -> List[Tu
     return out
 
 
+def _slot_custom_contours_in(slot: Slot, label: LabelSpec) -> List[List[Tuple[float, float]]]:
+    """Map normalized [0..1, 0..1] custom contour loop(s) for `slot` into exact sheet inches."""
+    raw_loops: List[List[Tuple[float, float]]] = []
+    if slot.art_id and slot.art_id in label.art_contours and label.art_contours[slot.art_id]:
+        raw_loops = label.art_contours[slot.art_id]
+    elif label.custom_contours:
+        raw_loops = label.custom_contours
+    if not raw_loops:
+        return []
+
+    unrot_w = label.width
+    unrot_h = label.height
+    out: List[List[Tuple[float, float]]] = []
+    for loop in raw_loops:
+        if len(loop) < 3:
+            continue
+        pts: List[Tuple[float, float]] = []
+        for nx, ny in loop:
+            lx = (float(nx) - 0.5) * unrot_w
+            ly = (float(ny) - 0.5) * unrot_h
+            if slot.rotated:
+                # Matches ReportLab c.rotate(90) (90 deg CCW)
+                rx, ry = -ly, lx
+            else:
+                rx, ry = lx, ly
+            pts.append((slot.cx + rx, slot.cy + ry))
+        if pts[0] != pts[-1]:
+            pts.append(pts[0])
+        out.append(pts)
+    return out
+
+
 def generate_plt(
     layout: LayoutResult,
     label: LabelSpec,
@@ -695,20 +731,29 @@ def generate_plt(
 
     active_slots = [s for s in layout.slots if s.enabled]
     for slot in active_slots:
-        poly = _sample_shape_points(
-            label.shape, slot.cx, slot.cy, slot.w, slot.h, label.corner_radius
-        )
-        poly = _apply_overcut(poly, overcut_in)
-        if not poly:
-            continue
-        px0, py0 = to_hpgl(*poly[0])
-        cmds.append(f"U{px0},{py0}")
-        last = (px0, py0)
-        for pt in poly[1:]:
-            px, py = to_hpgl(*pt)
-            if (px, py) != last:
-                cmds.append(f"D{px},{py}")
-                last = (px, py)
+        if label.shape == "custom":
+            polys = _slot_custom_contours_in(slot, label)
+            if not polys:
+                polys = [_sample_shape_points("rect", slot.cx, slot.cy, slot.w, slot.h, 0.0)]
+        else:
+            polys = [
+                _sample_shape_points(
+                    label.shape, slot.cx, slot.cy, slot.w, slot.h, label.corner_radius
+                )
+            ]
+
+        for poly in polys:
+            poly = _apply_overcut(poly, overcut_in)
+            if not poly:
+                continue
+            px0, py0 = to_hpgl(*poly[0])
+            cmds.append(f"U{px0},{py0}")
+            last = (px0, py0)
+            for pt in poly[1:]:
+                px, py = to_hpgl(*pt)
+                if (px, py) != last:
+                    cmds.append(f"D{px},{py}")
+                    last = (px, py)
 
     line2 = " ".join(cmds) + " "
     line3 = "TID:0;U0,0 U !PG;!PG;    "
@@ -815,6 +860,61 @@ def _draw_trim_ticks(c: pdf_canvas.Canvas, sheet: SheetSpec, layout: LayoutResul
     c.restoreState()
 
 
+def _draw_card_trim_ticks(c: pdf_canvas.Canvas, sheet: SheetSpec, layout: LayoutResult) -> None:
+    """Draw faint gray sheet-edge trim ticks aligned to rectangular card edges for paper-trimmer slicing."""
+    active = [s for s in layout.slots if s.enabled]
+    if not active:
+        return
+
+    # Collect unique card boundary coordinates (quantized to 0.005 in)
+    xs_set = set()
+    ys_set = set()
+    for s in active:
+        xs_set.add(round(s.cx - s.w / 2.0, 3))
+        xs_set.add(round(s.cx + s.w / 2.0, 3))
+        ys_set.add(round(s.cy - s.h / 2.0, 3))
+        ys_set.add(round(s.cy + s.h / 2.0, 3))
+
+    tick_len = (3.5 / MM_PER_IN) * PT_PER_IN
+    edge_inset = max(0.13, min(sheet.margin_left, sheet.margin_right, sheet.margin_bottom)) * PT_PER_IN
+    page_w = sheet.sheet_w * PT_PER_IN
+    top_y_lim = (sheet.sheet_h - sheet.top_band - 0.05) * PT_PER_IN
+    mark_guard = (sheet.mark_length_mm + 2.5) / MM_PER_IN * PT_PER_IN
+    mx0 = layout.mark_left * PT_PER_IN
+    mx1 = layout.mark_right * PT_PER_IN
+    my0 = layout.mark_bottom * PT_PER_IN
+    my1 = layout.mark_top * PT_PER_IN
+
+    c.saveState()
+    c.setStrokeColorRGB(0.55, 0.55, 0.55)
+    c.setLineWidth(0.4)
+    for y_in in sorted(ys_set):
+        y_pt = y_in * PT_PER_IN
+        if abs(y_pt - my0) < mark_guard or abs(y_pt - my1) < mark_guard:
+            continue
+        c.line(edge_inset, y_pt, edge_inset + tick_len, y_pt)
+        c.line(page_w - edge_inset - tick_len, y_pt, page_w - edge_inset, y_pt)
+    for x_in in sorted(xs_set):
+        x_pt = x_in * PT_PER_IN
+        if abs(x_pt - mx0) < mark_guard or abs(x_pt - mx1) < mark_guard:
+            continue
+        c.line(x_pt, edge_inset, x_pt, edge_inset + tick_len)
+        c.line(x_pt, top_y_lim - tick_len, x_pt, top_y_lim)
+    c.restoreState()
+
+
+def _polygon_path_pt(c: pdf_canvas.Canvas, polys_in: List[List[Tuple[float, float]]]):
+    p = c.beginPath()
+    for poly in polys_in:
+        if len(poly) < 3:
+            continue
+        p.moveTo(poly[0][0] * PT_PER_IN, poly[0][1] * PT_PER_IN)
+        for x_in, y_in in poly[1:]:
+            p.lineTo(x_in * PT_PER_IN, y_in * PT_PER_IN)
+        p.close()
+    return p
+
+
 def _clip_shape_path(
     c: pdf_canvas.Canvas,
     shape: ShapeType,
@@ -823,7 +923,10 @@ def _clip_shape_path(
     w_pt: float,
     h_pt: float,
     radius_pt: float,
+    custom_polys_in: Optional[List[List[Tuple[float, float]]]] = None,
 ):
+    if shape == "custom" and custom_polys_in:
+        return _polygon_path_pt(c, custom_polys_in)
     p = c.beginPath()
     if shape == "circle":
         p.circle(cx_pt, cy_pt, w_pt / 2.0)
@@ -882,6 +985,8 @@ def generate_print_pdf(
         bh_pt = h_pt + 2.0 * bleed_pt
         br_pt = (label.corner_radius * PT_PER_IN + bleed_pt) if label.shape == "rounded_rect" else 0.0
 
+        custom_polys = _slot_custom_contours_in(slot, label) if label.shape == "custom" else []
+
         art_entry = readers.get(slot.art_id or "")
         if art_entry is not None:
             reader, iw, ih, art_meta = art_entry
@@ -891,7 +996,18 @@ def generate_print_pdf(
             pan_y = float(art_meta.get("pan_y", 0.0))
 
             c.saveState()
-            clip_p = _clip_shape_path(c, label.shape, cx_pt, cy_pt, bw_pt, bh_pt, br_pt)
+            # In Kiss-Cut Card mode, print the entire rectangular card unclipped!
+            clip_shape: ShapeType = "rect" if (label.shape == "custom" and label.kiss_cut_card) else label.shape
+            clip_p = _clip_shape_path(
+                c,
+                clip_shape,
+                cx_pt,
+                cy_pt,
+                bw_pt,
+                bh_pt,
+                br_pt,
+                custom_polys_in=custom_polys if clip_shape == "custom" else None,
+            )
             c.clipPath(clip_p, stroke=0, fill=0)
 
             if slot.rotated:
@@ -924,15 +1040,24 @@ def generate_print_pdf(
         if show_cut_lines:
             c.saveState()
             c.setStrokeColorRGB(0.0, 0.75, 1.0)
-            c.setLineWidth(0.5)
+            c.setLineWidth(0.55)
             cut_p = _clip_shape_path(
-                c, label.shape, cx_pt, cy_pt, w_pt, h_pt, label.corner_radius * PT_PER_IN
+                c,
+                label.shape,
+                cx_pt,
+                cy_pt,
+                w_pt,
+                h_pt,
+                label.corner_radius * PT_PER_IN,
+                custom_polys_in=custom_polys if label.shape == "custom" else None,
             )
             c.drawPath(cut_p, stroke=1, fill=0)
             c.restoreState()
 
     if draw_trim_ticks:
         _draw_trim_ticks(c, sheet, layout)
+    if label.shape == "custom" and label.kiss_cut_card and label.card_trim_ticks:
+        _draw_card_trim_ticks(c, sheet, layout)
 
     _draw_l_marks(c, sheet, layout)
     c.showPage()

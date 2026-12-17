@@ -25,6 +25,11 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
+from app.contour import (
+    extract_contour_from_pdf,
+    extract_contour_from_svg,
+    trace_contour_from_image,
+)
 from app.discovery import discover_lan_devices
 from app.geometry import (
     HPGL_PER_IN,
@@ -201,6 +206,10 @@ class JobRequest(BaseModel):
     bleed: float = Field(0.0, ge=0.0, le=0.5)
     gap: float = Field(0.06, ge=0.0, le=2.0)
     pack_mode: str = "auto"
+    custom_contours: List[List[List[float]]] = Field(default_factory=list)
+    art_contours: Dict[str, List[List[List[float]]]] = Field(default_factory=dict)
+    kiss_cut_card: bool = False
+    card_trim_ticks: bool = True
     # Slots & artworks
     disabled_indices: List[int] = Field(default_factory=list)
     slot_art_map: Dict[str, str] = Field(default_factory=dict)
@@ -271,6 +280,17 @@ class PreviewRequest(JobRequest):
     show_slot_numbers: bool = True
 
 
+class TraceContourRequest(BaseModel):
+    art_id: str
+    mode: str = "auto"  # "auto" | "alpha" | "light_on_dark" | "dark_on_light" | "mask"
+    threshold: int = Field(120, ge=10, le=245)
+    offset_mm: float = Field(-0.3, ge=-10.0, le=10.0)
+    smoothing: float = Field(1.0, ge=0.0, le=3.0)
+    label_w_in: float = Field(4.0, gt=0.25, le=24.0)
+    label_h_in: float = Field(4.5, gt=0.25, le=24.0)
+    keep_all_islands: bool = False
+
+
 def _specs_from_req(req: JobRequest):
     sheet = SheetSpec(
         sheet_w=req.sheet_w,
@@ -294,6 +314,14 @@ def _specs_from_req(req: JobRequest):
         box_clearance=req.box_clearance,
         trim_ticks=req.trim_ticks,
     )
+    def _norm_loops(raw_loops: List[List[List[float]]]) -> List[List[Tuple[float, float]]]:
+        out: List[List[Tuple[float, float]]] = []
+        for loop in raw_loops or []:
+            pts = [(float(p[0]), float(p[1])) for p in loop if len(p) >= 2]
+            if len(pts) >= 3:
+                out.append(pts)
+        return out
+
     label = LabelSpec(
         shape=req.shape,  # type: ignore[arg-type]
         width=req.width,
@@ -302,6 +330,10 @@ def _specs_from_req(req: JobRequest):
         bleed=req.bleed,
         gap=req.gap,
         pack_mode=req.pack_mode,  # type: ignore[arg-type]
+        custom_contours=_norm_loops(req.custom_contours),
+        art_contours={aid: _norm_loops(loops) for aid, loops in (req.art_contours or {}).items()},
+        kiss_cut_card=req.kiss_cut_card,
+        card_trim_ticks=req.card_trim_ticks,
     )
     cal = CalibrationSpec(
         scale_x=req.scale_x,
@@ -577,6 +609,67 @@ def clear_artwork_tray():
 @app.delete("/api/artworks/{art_id}")
 def delete_artwork(art_id: str):
     return _remove_or_hide_artwork(art_id)
+
+
+@app.post("/api/contour/trace")
+def trace_artwork_contour(req: TraceContourRequest):
+    """Auto-trace custom cut contour(s) from an uploaded artwork (transparent PNG or card emblem)."""
+    art = ARTWORKS.get(req.art_id)
+    if not art:
+        raise HTTPException(status_code=404, detail=f"Artwork '{req.art_id}' not found.")
+    try:
+        res = trace_contour_from_image(
+            art["bytes"],  # type: ignore[arg-type]
+            mode=req.mode,
+            threshold=req.threshold,
+            offset_mm=req.offset_mm,
+            smoothing=req.smoothing,
+            label_w_in=req.label_w_in,
+            label_h_in=req.label_h_in,
+            keep_all_islands=req.keep_all_islands,
+        )
+        res["art_id"] = req.art_id
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/contour/upload")
+async def upload_custom_contour(
+    file: UploadFile = File(...),
+    threshold: int = Form(120),
+    offset_mm: float = Form(0.0),
+    smoothing: float = Form(1.0),
+    label_w_in: float = Form(4.0),
+    label_h_in: float = Form(4.5),
+    keep_all_islands: bool = Form(False),
+):
+    """Extract custom cut contour(s) from an SVG, PDF/.AI CutContour, or mask/emblem PNG."""
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty contour file.")
+    filename = file.filename or "contour.svg"
+    ext = Path(filename).suffix.lower()
+    try:
+        if ext == ".svg":
+            res = extract_contour_from_svg(raw)
+        elif ext in (".pdf", ".ai"):
+            res = extract_contour_from_pdf(raw)
+        else:
+            res = trace_contour_from_image(
+                raw,
+                mode="mask",
+                threshold=threshold,
+                offset_mm=offset_mm,
+                smoothing=smoothing,
+                label_w_in=label_w_in,
+                label_h_in=label_h_in,
+                keep_all_islands=keep_all_islands,
+            )
+        res["filename"] = filename
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not extract contour from {filename}: {exc}")
 
 
 @app.post("/api/layout")

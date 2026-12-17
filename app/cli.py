@@ -75,7 +75,13 @@ def _add_design_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mark-stroke", type=float, help="L-mark stroke thickness in mm (default 1).")
     p.add_argument("--mark-buffer", type=float, help="L-mark clearance buffer in mm (default 0.5).")
     p.add_argument("--no-corner-arrow", action="store_true", help="Hide Corner 1 arrow at bottom-left mark.")
-    p.add_argument("--shape", choices=["circle", "oval", "rect", "rounded_rect"], help="Label cut contour shape.")
+    p.add_argument("--shape", choices=["circle", "oval", "rect", "rounded_rect", "custom"], help="Label cut contour shape.")
+    p.add_argument("--kiss-cut-card", action="store_true", help="With --shape custom: print full rectangular card while cutting only inner emblem contour.")
+    p.add_argument("--no-card-trim-ticks", action="store_true", help="Disable faint outer card trim ticks in kiss-cut card mode.")
+    p.add_argument("--trace-mode", choices=["auto", "alpha", "light_on_dark", "dark_on_light", "mask"], help="Auto-trace custom contour from --art.")
+    p.add_argument("--trace-threshold", type=int, default=120, help="Auto-trace threshold (10-245, default 120).")
+    p.add_argument("--trace-offset-mm", type=float, default=-0.3, help="Contour offset in mm (negative insets inside border, default -0.3).")
+    p.add_argument("--trace-smoothing", type=float, default=1.0, help="Contour smoothing (0.0-3.0, default 1.0).")
     p.add_argument("--size", help="Label size in inches: D (circle) or WxH (e.g. 3.1 or 6x7.5).")
     p.add_argument("--corner-radius", type=float, help="Corner radius in inches for rounded_rect.")
     p.add_argument("--bleed", type=float, help="Artwork bleed outside cut line in inches.")
@@ -166,6 +172,10 @@ def _build_job_config(api: _RemoteBackend, ns: argparse.Namespace) -> Dict[str, 
         cfg["show_corner_arrow"] = False
     if getattr(ns, "shape", None):
         cfg["shape"] = ns.shape
+    if getattr(ns, "kiss_cut_card", False):
+        cfg["kiss_cut_card"] = True
+    if getattr(ns, "no_card_trim_ticks", False):
+        cfg["card_trim_ticks"] = False
     if getattr(ns, "size", None):
         lw, lh = _parse_pair(ns.size)
         cfg["width"], cfg["height"] = lw, lh
@@ -279,6 +289,23 @@ def _build_job_config(api: _RemoteBackend, ns: argparse.Namespace) -> Dict[str, 
         cfg["width"] = rec["width"]
         cfg["height"] = rec["height"]
         cfg.setdefault("pack_mode", "auto")
+
+    if getattr(ns, "trace_mode", None) and cfg.get("default_art_id"):
+        tr = api.json_req(
+            "POST",
+            "/api/contour/trace",
+            {
+                "art_id": cfg["default_art_id"],
+                "mode": ns.trace_mode,
+                "threshold": int(getattr(ns, "trace_threshold", 120)),
+                "offset_mm": float(getattr(ns, "trace_offset_mm", -0.3)),
+                "smoothing": float(getattr(ns, "trace_smoothing", 1.0)),
+                "label_w_in": float(cfg.get("width") or 4.0),
+                "label_h_in": float(cfg.get("height") or 4.5),
+            },
+        )
+        cfg["shape"] = "custom"
+        cfg["custom_contours"] = tr["contours"]
 
     return cfg
 

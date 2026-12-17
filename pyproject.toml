@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pxl-print-cut"
-version = "1.5.1"
+version = "1.6.0"
 description = "Self-hosted & desktop Print & Cut studio for Siser Romeo/Juliet and LAN IPP printers, with REST API, CLI, and official MCP v2 server."
 readme = "README.md"
 license = "MIT"

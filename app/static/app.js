@@ -12,6 +12,9 @@ const state = {
   shape: "circle",
   packMode: "auto",
   splitMode: "none",
+  customContours: [], // global fallback contour loops [[[x, y], ...]]
+  artContours: {},    // per-artwork traced contours { [artId]: [[[x, y], ...]] }
+  artContourMeta: {}, // { [artId]: { mode_used, point_count, offset_mm, ... } }
   machineModel: "romeo", // "romeo" (24") | "juliet" (12")
   layout: null,
   hoverSlot: -1,
@@ -142,6 +145,10 @@ function getPayload() {
     bleed: parseFloat($("bleed").value) || 0,
     gap: parseFloat($("gap").value) || 0,
     pack_mode: state.packMode,
+    custom_contours: state.customContours,
+    art_contours: state.artContours,
+    kiss_cut_card: Boolean($("kissCutCard")?.checked),
+    card_trim_ticks: Boolean($("cardTrimTicks")?.checked),
     disabled_indices: Array.from(state.disabledIndices),
     slot_art_map: state.slotArtMap,
     default_art_id: state.activeArtId,
@@ -290,7 +297,34 @@ function drawRoundedRectPath(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function traceShape(ctx, shape, cx, cy, w, h, radius) {
+function getContoursForArt(artId) {
+  if (artId && state.artContours[artId]?.length) return state.artContours[artId];
+  return state.customContours || [];
+}
+
+function traceCustomContoursPath(ctx, loops, cx, cy, unrotW, unrotH, rotated) {
+  ctx.beginPath();
+  for (const loop of loops) {
+    if (!loop || loop.length < 3) continue;
+    for (let i = 0; i < loop.length; i++) {
+      const lx = (loop[i][0] - 0.5) * unrotW;
+      const lyUp = (loop[i][1] - 0.5) * unrotH;
+      const rx = rotated ? -lyUp : lx;
+      const ry = rotated ? lx : lyUp;
+      const px = cx + rx;
+      const py = cy - ry;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  }
+}
+
+function traceShape(ctx, shape, cx, cy, w, h, radius, customLoops = null, unrotW = w, unrotH = h, rotated = false) {
+  if (shape === "custom" && customLoops && customLoops.length) {
+    traceCustomContoursPath(ctx, customLoops, cx, cy, unrotW, unrotH, rotated);
+    return;
+  }
   if (shape === "circle") {
     ctx.beginPath();
     ctx.arc(cx, cy, w / 2, 0, Math.PI * 2);
@@ -506,9 +540,14 @@ function drawSheet() {
     const bh = h + 2 * bleedPx;
     const br = payload.shape === "rounded_rect" ? radiusPx + bleedPx : 0;
 
+    const customLoops = payload.shape === "custom" ? getContoursForArt(slot.art_id) : null;
+    const unrotW = payload.width * pxPerIn;
+    const unrotH = (payload.shape === "circle" ? payload.width : payload.height) * pxPerIn;
+    const clipShape = (payload.shape === "custom" && payload.kiss_cut_card) ? "rect" : payload.shape;
+
     if (!slot.enabled) {
       ctx.save();
-      traceShape(ctx, payload.shape, cx, cy, w, h, radiusPx);
+      traceShape(ctx, clipShape, cx, cy, w, h, radiusPx, clipShape === "custom" ? customLoops : null, unrotW, unrotH, slot.rotated);
       ctx.fillStyle = "rgba(148, 163, 184, 0.18)";
       ctx.fill();
       ctx.strokeStyle = "rgba(100, 116, 139, 0.55)";
@@ -523,7 +562,7 @@ function drawSheet() {
     if (art && art.img && art.img.complete) {
       const tr = getArtTransform(art.id);
       ctx.save();
-      traceShape(ctx, payload.shape, cx, cy, bw, bh, br);
+      traceShape(ctx, clipShape, cx, cy, bw, bh, br, clipShape === "custom" ? customLoops : null, unrotW, unrotH, slot.rotated);
       ctx.clip();
 
       ctx.translate(cx, cy);
@@ -549,7 +588,7 @@ function drawSheet() {
       ctx.restore();
     } else {
       ctx.save();
-      traceShape(ctx, payload.shape, cx, cy, bw, bh, br);
+      traceShape(ctx, clipShape, cx, cy, bw, bh, br, clipShape === "custom" ? customLoops : null, unrotW, unrotH, slot.rotated);
       ctx.fillStyle = "rgba(8, 145, 178, 0.08)";
       ctx.fill();
       ctx.restore();
@@ -557,7 +596,7 @@ function drawSheet() {
 
     if (bleedPx > 0.8) {
       ctx.save();
-      traceShape(ctx, payload.shape, cx, cy, bw, bh, br);
+      traceShape(ctx, clipShape, cx, cy, bw, bh, br, clipShape === "custom" ? customLoops : null, unrotW, unrotH, slot.rotated);
       ctx.strokeStyle = "rgba(239, 68, 68, 0.45)";
       ctx.lineWidth = 0.8;
       ctx.setLineDash([2, 2]);
@@ -565,10 +604,21 @@ function drawSheet() {
       ctx.restore();
     }
 
+    // In Kiss-Cut Card mode, draw subtle dashed outer card edge + solid cyan inner emblem cut line
+    if (payload.shape === "custom" && payload.kiss_cut_card) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.65)";
+      ctx.lineWidth = 0.8;
+      ctx.setLineDash([3, 3]);
+      ctx.strokeRect(cx - w / 2, cy - h / 2, w, h);
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
     ctx.save();
-    traceShape(ctx, payload.shape, cx, cy, w, h, radiusPx);
+    traceShape(ctx, payload.shape, cx, cy, w, h, radiusPx, customLoops, unrotW, unrotH, slot.rotated);
     ctx.strokeStyle = state.hoverSlot === slot.index ? "#f97316" : "#06b6d4";
-    ctx.lineWidth = state.hoverSlot === slot.index ? 2.2 : 1.25;
+    ctx.lineWidth = state.hoverSlot === slot.index ? 2.4 : (payload.shape === "custom" ? 1.65 : 1.25);
     ctx.stroke();
     ctx.restore();
   }
@@ -661,8 +711,10 @@ function drawCropPreview() {
   const cy = size / 2;
 
   const tr = getArtTransform(art.id);
+  const customLoops = payload.shape === "custom" ? getContoursForArt(art.id) : null;
+  const clipShape = (payload.shape === "custom" && payload.kiss_cut_card) ? "rect" : payload.shape;
   ctx.save();
-  traceShape(ctx, payload.shape, cx, cy, bw, bh, br);
+  traceShape(ctx, clipShape, cx, cy, bw, bh, br, clipShape === "custom" ? customLoops : null, bw, bh, false);
   ctx.fillStyle = "#ffffff";
   ctx.fill();
   ctx.clip();
@@ -683,9 +735,9 @@ function drawCropPreview() {
 
   // Cut shape outline & subtle center crosshair
   ctx.save();
-  traceShape(ctx, payload.shape, cx, cy, bw, bh, br);
+  traceShape(ctx, payload.shape, cx, cy, bw, bh, br, customLoops, bw, bh, false);
   ctx.strokeStyle = "#22d3ee";
-  ctx.lineWidth = 1.5;
+  ctx.lineWidth = 1.6;
   ctx.stroke();
   ctx.strokeStyle = "rgba(255,255,255,0.4)";
   ctx.lineWidth = 0.8;
@@ -893,6 +945,110 @@ function setShapeUI(shape) {
   $("lblWidthLabel").firstChild.textContent = isCircle ? "Diameter (in)" : "Width (in)";
   $("lblHeightWrap").classList.toggle("hidden", isCircle);
   $("lblRadiusWrap").classList.toggle("hidden", shape !== "rounded_rect");
+  $("customContourBox")?.classList.toggle("hidden", shape !== "custom");
+  syncContourInfo();
+}
+
+function syncContourInfo() {
+  const info = $("contourInfo");
+  if (!info) return;
+  const aid = state.activeArtId;
+  const meta = aid ? state.artContourMeta[aid] : null;
+  const loops = getContoursForArt(aid);
+  if (meta && loops.length) {
+    const pts = loops.reduce((acc, c) => acc + c.length, 0);
+    info.textContent = `Traced (${meta.mode_used}) · ${loops.length} loop${loops.length > 1 ? "s" : ""} · ${pts} pts · offset ${meta.offset_mm ?? 0} mm`;
+  } else if (loops.length) {
+    const pts = loops.reduce((acc, c) => acc + c.length, 0);
+    info.textContent = `Custom contour ready · ${loops.length} loop${loops.length > 1 ? "s" : ""} · ${pts} pts`;
+  } else {
+    info.textContent = "Click Auto-Trace or upload an SVG / transparent mask to define the cut outline.";
+  }
+}
+
+let traceDebounceTimer = null;
+function scheduleLiveRetrace() {
+  if (state.shape !== "custom" || !state.activeArtId) return;
+  clearTimeout(traceDebounceTimer);
+  traceDebounceTimer = setTimeout(() => traceContourForArtwork(state.activeArtId, { silent: true }), 140);
+}
+
+async function traceContourForArtwork(artId, { silent = false } = {}) {
+  if (!artId) {
+    if (!silent) showToast("Upload an artwork first to trace its contour.");
+    return null;
+  }
+  const p = getPayload();
+  const body = {
+    art_id: artId,
+    mode: $("traceMode").value || "auto",
+    threshold: parseInt($("traceThreshold").value, 10) || 120,
+    offset_mm: parseFloat($("traceOffsetMm").value) || 0.0,
+    smoothing: parseFloat($("traceSmoothing").value) || 1.0,
+    label_w_in: p.width,
+    label_h_in: p.height,
+  };
+  try {
+    const res = await fetch("/api/contour/trace", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({ detail: "Trace failed" }));
+    if (!res.ok) {
+      if (!silent) showToast(`Trace failed: ${data.detail || "Error"}`, 5000);
+      return null;
+    }
+    state.artContours[artId] = data.contours;
+    state.customContours = data.contours;
+    state.artContourMeta[artId] = data;
+    // If auto-traced a light_on_dark or dark_on_light card (opaque), default Kiss-Cut Card ON;
+    // if transparent PNG alpha, user can toggle Kiss-Cut Card as desired
+    if (!silent && data.mode_used === "light_on_dark") {
+      $("kissCutCard").checked = true;
+      $("cardTrimTicksWrap").classList.remove("hidden");
+    }
+    syncContourInfo();
+    drawSheet();
+    if (!silent) {
+      showToast(`Traced emblem contour (${data.mode_used}, ${data.point_count} pts)!`, 3600);
+    }
+    return data;
+  } catch (err) {
+    if (!silent) showToast(`Trace failed: ${err.message || err}`, 5000);
+    return null;
+  }
+}
+
+async function uploadContourFile(file) {
+  if (!file) return;
+  const p = getPayload();
+  const fd = new FormData();
+  fd.append("file", file, file.name);
+  fd.append("threshold", String(parseInt($("traceThreshold").value, 10) || 120));
+  fd.append("offset_mm", String(parseFloat($("traceOffsetMm").value) || 0.0));
+  fd.append("smoothing", String(parseFloat($("traceSmoothing").value) || 1.0));
+  fd.append("label_w_in", String(p.width));
+  fd.append("label_h_in", String(p.height));
+  try {
+    const res = await fetch("/api/contour/upload", { method: "POST", body: fd });
+    const data = await res.json().catch(() => ({ detail: "Contour upload failed" }));
+    if (!res.ok) {
+      showToast(`Contour upload failed: ${data.detail || "Error"}`, 6000);
+      return;
+    }
+    state.customContours = data.contours;
+    if (state.activeArtId) {
+      state.artContours[state.activeArtId] = data.contours;
+      state.artContourMeta[state.activeArtId] = data;
+    }
+    setShapeUI("custom");
+    syncContourInfo();
+    drawSheet();
+    showToast(`Loaded contour from ${file.name} (${data.contour_count} loop, ${data.point_count} pts)!`, 4500);
+  } catch (err) {
+    showToast(`Contour upload failed: ${err.message || err}`, 6000);
+  }
 }
 
 function updateArtSizeHint() {
@@ -1756,13 +1912,12 @@ async function applyProjectToEditor(proj) {
   syncSplitUI();
 
   state.shape = c.shape || "circle";
-  document.querySelectorAll("#shapePresets .pill").forEach((b) => {
-    b.classList.toggle("active", b.dataset.shape === state.shape);
-  });
-  const isCircle = state.shape === "circle";
-  $("lblWidthLabel").firstChild.textContent = isCircle ? "Diameter (in)" : "Width (in)";
-  $("lblHeightWrap").classList.toggle("hidden", isCircle);
-  $("lblRadiusWrap").classList.toggle("hidden", state.shape !== "rounded_rect");
+  setShapeUI(state.shape);
+  state.customContours = c.custom_contours || [];
+  state.artContours = { ...(c.art_contours || {}) };
+  if ($("kissCutCard")) $("kissCutCard").checked = Boolean(c.kiss_cut_card);
+  if ($("cardTrimTicks")) $("cardTrimTicks").checked = c.card_trim_ticks !== false;
+  $("cardTrimTicksWrap")?.classList.toggle("hidden", !Boolean(c.kiss_cut_card));
   $("labelW").value = c.width ?? 3.1;
   $("labelH").value = c.height ?? 3.1;
   $("cornerRadius").value = c.corner_radius ?? 0.25;
@@ -2344,16 +2499,57 @@ function bindEvents() {
 
   // Shape presets
   document.querySelectorAll("#shapePresets .pill").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#shapePresets .pill").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.shape = btn.dataset.shape;
-      const isCircle = state.shape === "circle";
-      $("lblWidthLabel").firstChild.textContent = isCircle ? "Diameter (in)" : "Width (in)";
-      $("lblHeightWrap").classList.toggle("hidden", isCircle);
-      $("lblRadiusWrap").classList.toggle("hidden", state.shape !== "rounded_rect");
+    btn.addEventListener("click", async () => {
+      setShapeUI(btn.dataset.shape);
       scheduleLayout(true);
+      if (btn.dataset.shape === "custom" && state.activeArtId && !getContoursForArt(state.activeArtId).length) {
+        await traceContourForArtwork(state.activeArtId, { silent: false });
+      }
     });
+  });
+
+  // Custom Contour & Kiss-Cut Card controls
+  $("kissCutCard").addEventListener("change", () => {
+    $("cardTrimTicksWrap").classList.toggle("hidden", !$("kissCutCard").checked);
+    drawSheet();
+  });
+  $("cardTrimTicks").addEventListener("change", () => drawSheet());
+  $("traceMode").addEventListener("change", () => scheduleLiveRetrace());
+  $("traceThreshold").addEventListener("input", () => {
+    $("traceThresholdVal").textContent = $("traceThreshold").value;
+    scheduleLiveRetrace();
+  });
+  $("traceOffsetMm").addEventListener("input", () => {
+    $("traceOffsetVal").textContent = Number($("traceOffsetMm").value).toFixed(1);
+    scheduleLiveRetrace();
+  });
+  $("traceSmoothing").addEventListener("input", () => {
+    $("traceSmoothingVal").textContent = Number($("traceSmoothing").value).toFixed(1);
+    scheduleLiveRetrace();
+  });
+  $("btnTraceContour").addEventListener("click", () => traceContourForArtwork(state.activeArtId, { silent: false }));
+  $("btnTraceAllContours").addEventListener("click", async () => {
+    if (!state.artworks.length) {
+      showToast("Upload artworks first.");
+      return;
+    }
+    let ok = 0;
+    for (const art of state.artworks) {
+      const r = await traceContourForArtwork(art.id, { silent: true });
+      if (r) ok += 1;
+    }
+    syncContourInfo();
+    drawSheet();
+    showToast(`Auto-traced custom contours for ${ok} / ${state.artworks.length} artworks!`, 4200);
+  });
+  $("contourFileInput").addEventListener("change", async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    try {
+      await uploadContourFile(f);
+    } finally {
+      e.target.value = "";
+    }
   });
 
   // Split mode tabs
