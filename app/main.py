@@ -1132,13 +1132,13 @@ def _printer_queue_worker(printer_key: Tuple[str, int]) -> None:
                     j["progress"] = 100
                     j["elapsed_s"] = res.get("elapsed_s", round(time.monotonic() - started, 1))
                     j["result"] = res
-        except PrintJobCancelledError:
+        except PrintJobCancelledError as exc:
             with _PRINT_JOBS_LOCK:
                 j = _PRINT_JOBS.get(token)
                 if j is not None:
                     j["status"] = "cancelled"
                     j["stage"] = "cancelled"
-                    j["message"] = "Cancelled before streaming."
+                    j["message"] = str(exc) or "Cancelled before streaming."
                     j["elapsed_s"] = round(time.monotonic() - started, 1)
         except Exception as exc:
             logger.exception("Direct print job %s to %s:%s failed", token, ip, port)
@@ -1321,7 +1321,17 @@ def cancel_printer_job(token: str):
             if ev:
                 ev.set()
             j["message"] = "Cancelling…"
-            return {"ok": True, "status": "cancelling"}
+            return {"ok": True, "status": "cancelling", "message": "Cancelling print job…"}
+        if j["status"] == "running" and int(j.get("copies", 1)) > 1:
+            ev = _PRINT_JOB_CANCEL.get(token)
+            if ev:
+                ev.set()
+            j["message"] = "Stopping after current copy finishes…"
+            return {
+                "ok": True,
+                "status": "cancelling",
+                "message": "Will stop remaining copies after the current sheet finishes.",
+            }
         if j["status"] == "running":
             raise HTTPException(
                 status_code=409,

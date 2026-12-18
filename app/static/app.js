@@ -1519,14 +1519,18 @@ function renderPrintQueue(queueData) {
     else badge.textContent = "Failed";
     right.appendChild(badge);
 
-    if (
-      job.status === "queued" ||
-      (job.status === "running" && ["preparing", "probing", "rasterizing", "waiting_printer"].includes(job.stage))
-    ) {
+    const canCancelRunning =
+      job.status === "running" &&
+      (["preparing", "probing", "rasterizing", "waiting_printer"].includes(job.stage) ||
+        Number(job.copies || 1) > 1);
+    if (job.status === "queued" || canCancelRunning) {
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
       cancelBtn.className = "btn btn-ghost btn-xs";
-      cancelBtn.textContent = "Cancel";
+      cancelBtn.textContent =
+        job.status === "running" && Number(job.copies || 1) > 1 && job.stage === "streaming"
+          ? "Stop Remaining"
+          : "Cancel";
       cancelBtn.addEventListener("click", () => cancelQueuedPrintJob(job.job_token));
       right.appendChild(cancelBtn);
     }
@@ -1571,7 +1575,7 @@ async function cancelQueuedPrintJob(token) {
     if (!res.ok) {
       showToast(data.detail || "Could not cancel print job", 5000);
     } else {
-      showToast("Cancelled queued print job");
+      showToast(data.message || "Cancelled queued print job", 4500);
     }
   } finally {
     refreshPrintQueue();

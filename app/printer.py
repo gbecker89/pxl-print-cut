@@ -262,6 +262,8 @@ def _parse_ipp_response(raw: bytes) -> Tuple[int, Dict[str, List[Any]]]:
         elif tag == 0x32 and vlen == 9:
             rx, ry, u = struct.unpack(">iiB", val_raw)
             val = f"{rx}x{ry} {'dpi' if u == 3 else 'dpcm'}"
+        elif tag == 0x33 and vlen == 8:
+            val = struct.unpack(">ii", val_raw)
         else:
             val = val_raw.decode("utf-8", errors="replace")
         if cur_name:
@@ -513,6 +515,46 @@ def pdf_to_pwg_raster(
     return bytes(out), width_px, height_px, feed_w_in, feed_h_in
 
 
+def _probe_format_max_copies(
+    ip: str,
+    port: int,
+    path: str,
+    doc_format: str,
+    timeout: float = 3.0,
+) -> int:
+    """Query copies-supported specifically for the chosen document-format.
+
+    Inkjet PWG Raster printers (like the Epson ET-8550) report copies-supported=(1, 99)
+    globally for JPEG/ESC-PR, but (1, 1) when document-format=image/pwg-raster because
+    they stream scanlines without a full-page RAM buffer.
+    """
+    default_max = 1 if doc_format == "image/pwg-raster" else 99
+    uri = f"ipps://{ip}:{port}{path}"
+    body = struct.pack(">BBHI", 2, 0, 0x000B, 1) + b"\x01"
+    body += _ipp_str(0x47, "attributes-charset", "utf-8")
+    body += _ipp_str(0x48, "attributes-natural-language", "en")
+    body += _ipp_str(0x45, "printer-uri", uri)
+    body += _ipp_str(0x49, "document-format", doc_format)
+    body += _ipp_str(0x44, "requested-attributes", "copies-supported")
+    body += b"\x03"
+    try:
+        raw = _ipp_post(ip, port, path, body, timeout=timeout)
+        status, attrs = _parse_ipp_response(raw)
+        if status >= 0x0400:
+            return default_max
+        cs = attrs.get("copies-supported")
+        if not cs:
+            return default_max
+        first = cs[0]
+        if isinstance(first, tuple) and len(first) == 2:
+            return max(1, int(first[1]))
+        if isinstance(first, int):
+            return max(1, first)
+        return default_max
+    except Exception:
+        return default_max
+
+
 def _media_keyword_for_size(w_in: float, h_in: float) -> Optional[str]:
     pair = (round(min(w_in, h_in), 2), round(max(w_in, h_in), 2))
     known = {
@@ -592,159 +634,227 @@ def print_pdf_to_ipp(
 
     check_cancelled()
 
+    # Check whether the printer natively supports multi-copy for this exact document-format.
+    # For example, Epson ET-8550 advertises copies-supported=(1, 1) for image/pwg-raster,
+    # so sending copies=N in one IPP header silently prints only 1 sheet. In that case we
+    # reuse the single already-rasterized doc_payload and stream N clean sequential sheets.
+    max_hw_copies = _probe_format_max_copies(ip, port, path, doc_format) if copies > 1 else 1
+    if copies > 1 and copies > max_hw_copies:
+        num_submissions = copies
+        ipp_copies = 1
+        copy_mode = "sequential"
+    else:
+        num_submissions = 1
+        ipp_copies = copies
+        copy_mode = "native"
+
     # Exact sheet dimensions in hundredths of mm (standard IPP unit)
     x_dim = int(round(feed_w_in * 2540.0))
     y_dim = int(round(feed_h_in * 2540.0))
 
     uri = f"ipps://{ip}:{port}{path}"
-    ipp_header = bytearray(struct.pack(">BBHI", 2, 0, 0x0002, 2))  # Print-Job (0x0002)
-    ipp_header += b"\x01"  # operation-attributes-tag
-    ipp_header += _ipp_str(0x47, "attributes-charset", "utf-8")
-    ipp_header += _ipp_str(0x48, "attributes-natural-language", "en")
-    ipp_header += _ipp_str(0x45, "printer-uri", uri)
-    ipp_header += _ipp_str(0x42, "requesting-user-name", "pxl-print-cut")
-    ipp_header += _ipp_str(0x42, "job-name", job_name[:80])
-    ipp_header += _ipp_str(0x49, "document-format", doc_format)
 
-    ipp_header += b"\x02"  # job-attributes-tag
-    ipp_header += _ipp_int(0x21, "copies", copies)
-    ipp_header += _ipp_int(0x23, "print-quality", print_quality)
-    ipp_header += _ipp_str(0x44, "print-scaling", "none")
-    ipp_header += _ipp_str(0x44, "print-color-mode", "color")
+    def _build_ipp_header(title: str, copies_attr: int, req_id: int) -> bytes:
+        hdr = bytearray(struct.pack(">BBHI", 2, 0, 0x0002, req_id))  # Print-Job (0x0002)
+        hdr += b"\x01"  # operation-attributes-tag
+        hdr += _ipp_str(0x47, "attributes-charset", "utf-8")
+        hdr += _ipp_str(0x48, "attributes-natural-language", "en")
+        hdr += _ipp_str(0x45, "printer-uri", uri)
+        hdr += _ipp_str(0x42, "requesting-user-name", "pxl-print-cut")
+        hdr += _ipp_str(0x42, "job-name", title[:80])
+        hdr += _ipp_str(0x49, "document-format", doc_format)
 
-    # Assemble media-col with standard 3.00mm (300) bordered margins -> ZERO borderless expansion
-    ipp_header += _ipp_attr(0x34, "media-col", b"")
-    ipp_header += _ipp_str(0x4A, "", "media-size")
-    ipp_header += _ipp_attr(0x34, "", b"")
-    ipp_header += _ipp_str(0x4A, "", "x-dimension")
-    ipp_header += _ipp_attr(0x21, "", struct.pack(">i", x_dim))
-    ipp_header += _ipp_str(0x4A, "", "y-dimension")
-    ipp_header += _ipp_attr(0x21, "", struct.pack(">i", y_dim))
-    ipp_header += _ipp_attr(0x37, "", b"")  # end media-size
-    for mside in ("media-bottom-margin", "media-left-margin", "media-right-margin", "media-top-margin"):
-        ipp_header += _ipp_str(0x4A, "", mside)
-        ipp_header += _ipp_attr(0x21, "", struct.pack(">i", 300))  # 3.00 mm standard bordered
-    if media_source:
-        ipp_header += _ipp_str(0x4A, "", "media-source")
-        ipp_header += _ipp_attr(0x44, "", media_source.encode("utf-8"))
-    if media_type:
-        ipp_header += _ipp_str(0x4A, "", "media-type")
-        ipp_header += _ipp_attr(0x44, "", media_type.encode("utf-8"))
-    ipp_header += _ipp_attr(0x37, "", b"")  # end media-col
+        hdr += b"\x02"  # job-attributes-tag
+        hdr += _ipp_int(0x21, "copies", copies_attr)
+        hdr += _ipp_int(0x23, "print-quality", print_quality)
+        hdr += _ipp_str(0x44, "print-scaling", "none")
+        hdr += _ipp_str(0x44, "print-color-mode", "color")
 
-    ipp_header += b"\x03"  # end-of-attributes
-    ipp_header_bytes = bytes(ipp_header)
+        # Assemble media-col with standard 3.00mm (300) bordered margins -> ZERO borderless expansion
+        hdr += _ipp_attr(0x34, "media-col", b"")
+        hdr += _ipp_str(0x4A, "", "media-size")
+        hdr += _ipp_attr(0x34, "", b"")
+        hdr += _ipp_str(0x4A, "", "x-dimension")
+        hdr += _ipp_attr(0x21, "", struct.pack(">i", x_dim))
+        hdr += _ipp_str(0x4A, "", "y-dimension")
+        hdr += _ipp_attr(0x21, "", struct.pack(">i", y_dim))
+        hdr += _ipp_attr(0x37, "", b"")  # end media-size
+        for mside in ("media-bottom-margin", "media-left-margin", "media-right-margin", "media-top-margin"):
+            hdr += _ipp_str(0x4A, "", mside)
+            hdr += _ipp_attr(0x21, "", struct.pack(">i", 300))  # 3.00 mm standard bordered
+        if media_source:
+            hdr += _ipp_str(0x4A, "", "media-source")
+            hdr += _ipp_attr(0x44, "", media_source.encode("utf-8"))
+        if media_type:
+            hdr += _ipp_str(0x4A, "", "media-type")
+            hdr += _ipp_attr(0x44, "", media_type.encode("utf-8"))
+        hdr += _ipp_attr(0x37, "", b"")  # end media-col
+
+        hdr += b"\x03"  # end-of-attributes
+        return bytes(hdr)
 
     total_bytes = len(doc_payload)
     total_mb = total_bytes / (1024 * 1024)
 
-    def _sleep_cancellable(seconds: float) -> None:
+    def _sleep_cancellable(seconds: float, done_copies: int = 0) -> None:
         if cancel_event is not None:
             if cancel_event.wait(seconds):
+                if done_copies > 0:
+                    raise PrintJobCancelledError(f"Stopped after {done_copies}/{num_submissions} copies.")
                 raise PrintJobCancelledError("Print job cancelled while waiting for printer.")
         else:
             time.sleep(seconds)
 
-    # Wait for printer to finish any active sheet before streaming (avoids 0x0507 busy)
-    wait_start = time.monotonic()
-    while True:
-        check_cancelled()
-        st = probe_printer(ip, port, path=path, timeout=4.0)
-        if not st.get("online") or st.get("state") != "Printing":
-            break
-        waited = time.monotonic() - wait_start
-        if waited >= max_busy_wait_s:
-            raise PrinterBusyError(f"{short_model} stayed busy printing for {int(waited)}s.")
-        report(
-            "waiting_printer",
-            25,
-            f"Waiting for {short_model} to finish current sheet ({int(waited)}s)…",
-            0,
-            total_bytes,
-        )
-        _sleep_cancellable(2.5)
+    job_ids: List[Any] = []
+    last_status_msg = "successful-ok"
+    copy_span = 72.0 / max(1, num_submissions)
 
-    def _on_stream(sent: int, total: int) -> None:
-        frac = sent / max(1, total)
-        pct = 25 + int(frac * 72)
-        sent_mb = sent / (1024 * 1024)
-        if sent >= total:
-            report(
-                "finalizing",
-                97,
-                f"Sent all {total_mb:.1f} MB — waiting for {short_model} confirmation…",
-                sent,
-                total,
-            )
-        else:
-            report(
-                "streaming",
-                pct,
-                f"Streaming to {short_model}: {sent_mb:.1f} / {total_mb:.1f} MB ({int(frac * 100)}%)…",
-                sent,
-                total,
-            )
+    for copy_idx in range(1, num_submissions + 1):
+        done_so_far = copy_idx - 1
+        if cancel_event is not None and cancel_event.is_set():
+            if done_so_far > 0:
+                raise PrintJobCancelledError(f"Stopped after {done_so_far}/{num_submissions} copies.")
+            raise PrintJobCancelledError("Print job cancelled before streaming.")
 
-    # Stream job, retrying automatically if the printer momentarily reports 0x0507 (busy)
-    attempt = 0
-    while True:
-        check_cancelled()
-        attempt += 1
-        logger.info(
-            "Streaming print job '%s' to %s:%s (attempt %d, %s, %.2f MB, quality=%d, media=%s/%s)",
-            job_name, ip, port, attempt, raster_info, total_mb, print_quality, media_source, media_type,
-        )
-        raw_resp = _ipp_post_stream(
-            ip=ip,
-            port=port,
-            path=path,
-            ipp_header=ipp_header_bytes,
-            doc_payload=doc_payload,
-            timeout=600.0,
-            chunk_size=32768,
-            progress_cb=_on_stream,
-        )
-        status, attrs = _parse_ipp_response(raw_resp)
-        if status == 0x0507:  # server-error-busy
-            waited = time.monotonic() - wait_start
-            if waited >= max_busy_wait_s:
-                raise PrinterBusyError(f"{short_model} remained busy (0x0507) after {int(waited)}s.")
-            logger.info("Printer %s returned 0x0507 (busy) for '%s'; retrying in 3s…", ip, job_name)
+        copy_prefix = f"Copy {copy_idx}/{num_submissions} — " if num_submissions > 1 else ""
+        copy_base_pct = 25.0 + done_so_far * copy_span
+        copy_title = f"{job_name[:68]} ({copy_idx}/{num_submissions})" if num_submissions > 1 else job_name[:80]
+        ipp_header_bytes = _build_ipp_header(copy_title, ipp_copies, req_id=1 + copy_idx)
+
+        # Brief cooldown between back-to-back copies so the printer finishes ejecting the previous sheet
+        if copy_idx > 1:
             report(
                 "waiting_printer",
-                25,
-                f"{short_model} is busy finishing the previous sheet — retrying shortly…",
+                int(copy_base_pct),
+                f"{copy_prefix}Waiting for {short_model} to clear previous sheet…",
                 0,
                 total_bytes,
             )
-            _sleep_cancellable(3.0)
-            continue
-        break
+            _sleep_cancellable(2.0, done_copies=done_so_far)
+
+        # Wait for printer to finish any active sheet before streaming (avoids 0x0507 busy)
+        wait_start = time.monotonic()
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                if done_so_far > 0:
+                    raise PrintJobCancelledError(f"Stopped after {done_so_far}/{num_submissions} copies.")
+                raise PrintJobCancelledError("Print job cancelled while waiting for printer.")
+            st = probe_printer(ip, port, path=path, timeout=4.0)
+            if not st.get("online") or st.get("state") != "Printing":
+                break
+            waited = time.monotonic() - wait_start
+            if waited >= max_busy_wait_s:
+                raise PrinterBusyError(f"{short_model} stayed busy printing for {int(waited)}s.")
+            report(
+                "waiting_printer",
+                int(copy_base_pct),
+                f"{copy_prefix}Waiting for {short_model} to finish current sheet ({int(waited)}s)…",
+                0,
+                total_bytes,
+            )
+            _sleep_cancellable(2.5, done_copies=done_so_far)
+
+        def _on_stream(
+            sent: int,
+            total: int,
+            _base: float = copy_base_pct,
+            _prefix: str = copy_prefix,
+        ) -> None:
+            frac = sent / max(1, total)
+            pct = int(_base + frac * copy_span)
+            sent_mb = sent / (1024 * 1024)
+            if sent >= total:
+                report(
+                    "finalizing",
+                    min(97, pct),
+                    f"{_prefix}Sent {total_mb:.1f} MB — waiting for {short_model} confirmation…",
+                    sent,
+                    total,
+                )
+            else:
+                report(
+                    "streaming",
+                    min(97, pct),
+                    f"{_prefix}Streaming to {short_model}: {sent_mb:.1f} / {total_mb:.1f} MB ({int(frac * 100)}%)…",
+                    sent,
+                    total,
+                )
+
+        # Stream sheet, retrying automatically if the printer momentarily reports 0x0507 (busy)
+        attempt = 0
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                if done_so_far > 0:
+                    raise PrintJobCancelledError(f"Stopped after {done_so_far}/{num_submissions} copies.")
+                raise PrintJobCancelledError("Print job cancelled before streaming.")
+            attempt += 1
+            logger.info(
+                "Streaming print job '%s' (%d/%d) to %s:%s (attempt %d, %s, %.2f MB, quality=%d, ipp_copies=%d, media=%s/%s)",
+                copy_title, copy_idx, num_submissions, ip, port, attempt, raster_info, total_mb,
+                print_quality, ipp_copies, media_source, media_type,
+            )
+            raw_resp = _ipp_post_stream(
+                ip=ip,
+                port=port,
+                path=path,
+                ipp_header=ipp_header_bytes,
+                doc_payload=doc_payload,
+                timeout=600.0,
+                chunk_size=32768,
+                progress_cb=_on_stream,
+            )
+            status, attrs = _parse_ipp_response(raw_resp)
+            if status == 0x0507:  # server-error-busy
+                waited = time.monotonic() - wait_start
+                if waited >= max_busy_wait_s:
+                    raise PrinterBusyError(f"{short_model} remained busy (0x0507) after {int(waited)}s.")
+                logger.info("Printer %s returned 0x0507 (busy) for '%s'; retrying in 3s…", ip, copy_title)
+                report(
+                    "waiting_printer",
+                    int(copy_base_pct),
+                    f"{copy_prefix}{short_model} is busy finishing the previous sheet — retrying shortly…",
+                    0,
+                    total_bytes,
+                )
+                _sleep_cancellable(3.0, done_copies=done_so_far)
+                continue
+            break
+
+        if status >= 0x0400:
+            msg = attrs.get("status-message", [f"IPP error 0x{status:04x}"])[0]
+            if done_so_far > 0:
+                raise RuntimeError(f"Copy {copy_idx}/{num_submissions} rejected (0x{status:04x}): {msg} ({done_so_far} already printed)")
+            raise RuntimeError(f"Printer rejected job (0x{status:04x}): {msg}")
+
+        jid = attrs.get("job-id", [None])[0]
+        job_ids.append(jid)
+        last_status_msg = attrs.get("status-message", ["successful-ok"])[0]
+        logger.info(
+            "Print job '%s' (%d/%d) accepted by %s (job_id=%s, %.2f MB)",
+            copy_title, copy_idx, num_submissions, ip, jid, total_mb,
+        )
 
     elapsed = round(time.monotonic() - t0, 2)
-
-    if status >= 0x0400:
-        msg = attrs.get("status-message", [f"IPP error 0x{status:04x}"])[0]
-        raise RuntimeError(f"Printer rejected job (0x{status:04x}): {msg}")
-
-    job_id = attrs.get("job-id", [None])[0]
-    logger.info(
-        "Print job '%s' accepted by %s (job_id=%s, %.2f MB in %.1fs)",
-        job_name, ip, job_id, total_mb, elapsed,
-    )
+    job_id = job_ids[-1] if job_ids else None
     job_label = job_id if job_id is not None else "ok"
-    report("done", 100, f"Sent full {total_mb:.1f} MB job to {short_model} (Job #{job_label})!", total_bytes, total_bytes)
+    if num_submissions > 1:
+        done_msg = f"Sent all {num_submissions}/{num_submissions} copies ({total_mb:.1f} MB each) to {short_model}!"
+    else:
+        done_msg = f"Sent full {total_mb:.1f} MB job to {short_model} (Job #{job_label})!"
+    report("done", 100, done_msg, total_bytes * num_submissions, total_bytes * num_submissions)
 
     return {
         "ok": True,
         "host": ip,
         "port": port,
         "job_id": job_id,
-        "status_message": attrs.get("status-message", ["successful-ok"])[0],
+        "job_ids": job_ids,
+        "status_message": last_status_msg,
         "format": doc_format,
         "raster_px": raster_info,
-        "bytes_sent": total_bytes,
+        "bytes_sent": total_bytes * num_submissions,
         "copies": copies,
+        "copy_mode": copy_mode,
         "media_source": media_source,
         "media_type": media_type,
         "elapsed_s": elapsed,
