@@ -42,6 +42,8 @@ const state = {
     marks: true,
   },
   canvasZoom: 1,
+  canvasPanX: 0,
+  canvasPanY: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -353,6 +355,68 @@ function traceShape(ctx, shape, cx, cy, w, h, radius, customLoops = null, unrotW
   }
 }
 
+function syncZoomReadout() {
+  const pct = Math.round((state.canvasZoom || 1) * 100);
+  const btn = $("btnZoomReset");
+  if (btn) {
+    btn.textContent = `${pct}%`;
+    btn.setAttribute("aria-pressed", String(state.canvasZoom > 1.01));
+  }
+}
+
+function zoomCanvasTo(nextZoom, pivotPx = null, pivotPy = null) {
+  const clamped = Math.max(1, Math.min(8, Number(nextZoom) || 1));
+  const ct = canvasTransform;
+  if (clamped <= 1.01) {
+    state.canvasZoom = 1;
+    state.canvasPanX = 0;
+    state.canvasPanY = 0;
+    syncZoomReadout();
+    drawSheet();
+    return;
+  }
+  if (ct && ct.pxPerIn > 0 && ct.fitPxPerIn > 0 && ct.cssW > 0) {
+    const px = pivotPx !== null ? pivotPx : ct.cssW / 2;
+    const py = pivotPy !== null ? pivotPy : ct.cssH / 2;
+    const xIn = (px - ct.ox) / ct.pxPerIn;
+    const yIn = ct.sheetH - (py - ct.oy) / ct.pxPerIn;
+    const newPxPerIn = ct.fitPxPerIn * clamped;
+    const newSheetPxW = ct.sheetW * newPxPerIn;
+    const newSheetPxH = ct.sheetH * newPxPerIn;
+    const newBaseOx = (ct.cssW - newSheetPxW) / 2 + 10;
+    const newBaseOy = (ct.cssH - newSheetPxH) / 2 + 10;
+    state.canvasPanX = px - newBaseOx - xIn * newPxPerIn;
+    state.canvasPanY = py - newBaseOy - (ct.sheetH - yIn) * newPxPerIn;
+  }
+  state.canvasZoom = clamped;
+  syncZoomReadout();
+  drawSheet();
+}
+
+function focusSlotZoom(slot) {
+  const ct = canvasTransform;
+  if (!slot || !ct || !ct.fitPxPerIn) return;
+  if (state.canvasZoom >= 2.2) {
+    zoomCanvasTo(1);
+    return;
+  }
+  const targetH = ct.cssH * 0.72;
+  const targetW = ct.cssW * 0.72;
+  const zH = targetH / Math.max(1, slot.h * ct.fitPxPerIn);
+  const zW = targetW / Math.max(1, slot.w * ct.fitPxPerIn);
+  const clamped = Math.max(2.5, Math.min(6, Math.min(zH, zW)));
+  const newPxPerIn = ct.fitPxPerIn * clamped;
+  const newSheetPxW = ct.sheetW * newPxPerIn;
+  const newSheetPxH = ct.sheetH * newPxPerIn;
+  const newBaseOx = (ct.cssW - newSheetPxW) / 2 + 10;
+  const newBaseOy = (ct.cssH - newSheetPxH) / 2 + 10;
+  state.canvasZoom = clamped;
+  state.canvasPanX = ct.cssW / 2 - newBaseOx - slot.cx * newPxPerIn;
+  state.canvasPanY = ct.cssH / 2 - newBaseOy - (ct.sheetH - slot.cy) * newPxPerIn;
+  syncZoomReadout();
+  drawSheet();
+}
+
 function drawSheet() {
   const wrap = $("canvasWrap");
   const canvas = $("sheetCanvas");
@@ -361,17 +425,18 @@ function drawSheet() {
 
   const payload = getPayload();
   const rect = wrap.getBoundingClientRect();
-  const availW = Math.max(240, rect.width - 30);
-  const availH = Math.max(240, rect.height - 30);
+  const cssW = Math.max(280, Math.floor(rect.width - 16));
+  const cssH = Math.max(240, Math.floor(rect.height - 16));
 
   const rulerPad = 24;
   const fitPxPerIn = Math.min(
-    (availW - rulerPad) / payload.sheet_w,
-    (availH - rulerPad) / payload.sheet_h
+    (cssW - rulerPad - 20) / payload.sheet_w,
+    (cssH - rulerPad - 20) / payload.sheet_h
   );
-  const zoom = Number(state.canvasZoom || 1);
-  wrap.classList.toggle("zoomed", zoom > 1.01);
+  const zoom = Math.max(1, Math.min(8, Number(state.canvasZoom || 1)));
+  state.canvasZoom = zoom;
   const pxPerIn = fitPxPerIn * zoom;
+  canvas.classList.toggle("can-pan", zoom > 1.01);
 
   const layers = state.layers || { artView: "full", cuts: true, boldCuts: false, marks: true };
   const artView = layers.artView || "full";
@@ -412,10 +477,7 @@ function drawSheet() {
     ctx.stroke();
   };
 
-  const cssW = Math.round(payload.sheet_w * pxPerIn + rulerPad);
-  const cssH = Math.round(payload.sheet_h * pxPerIn + rulerPad);
   const dpr = window.devicePixelRatio || 1;
-
   canvas.style.width = `${cssW}px`;
   canvas.style.height = `${cssH}px`;
   canvas.width = Math.round(cssW * dpr);
@@ -424,9 +486,35 @@ function drawSheet() {
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-  const ox = rulerPad;
-  const oy = rulerPad;
-  canvasTransform = { ox, oy, pxPerIn, sheetW: payload.sheet_w, sheetH: payload.sheet_h };
+  const sheetPxW = payload.sheet_w * pxPerIn;
+  const sheetPxH = payload.sheet_h * pxPerIn;
+  const baseOx = (cssW - sheetPxW) / 2 + 10;
+  const baseOy = (cssH - sheetPxH) / 2 + 10;
+
+  if (zoom <= 1.01) {
+    state.canvasPanX = 0;
+    state.canvasPanY = 0;
+  } else {
+    const maxPanX = Math.max(40, (sheetPxW - cssW) / 2 + 90);
+    const maxPanY = Math.max(40, (sheetPxH - cssH) / 2 + 90);
+    state.canvasPanX = Math.max(-maxPanX, Math.min(maxPanX, state.canvasPanX));
+    state.canvasPanY = Math.max(-maxPanY, Math.min(maxPanY, state.canvasPanY));
+  }
+
+  const ox = baseOx + state.canvasPanX;
+  const oy = baseOy + state.canvasPanY;
+  canvasTransform = {
+    ox,
+    oy,
+    baseOx,
+    baseOy,
+    fitPxPerIn,
+    pxPerIn,
+    cssW,
+    cssH,
+    sheetW: payload.sheet_w,
+    sheetH: payload.sheet_h,
+  };
 
   const toX = (xIn) => ox + xIn * pxPerIn;
   const toY = (yIn) => oy + (payload.sheet_h - yIn) * pxPerIn;
@@ -434,32 +522,40 @@ function drawSheet() {
   ctx.fillStyle = "#1c212b";
   ctx.fillRect(0, 0, cssW, cssH);
 
-  const sheetPxW = payload.sheet_w * pxPerIn;
-  const sheetPxH = payload.sheet_h * pxPerIn;
+  ctx.save();
+  ctx.shadowColor = "rgba(0, 0, 0, 0.35)";
+  ctx.shadowBlur = 22;
+  ctx.shadowOffsetY = 6;
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(ox, oy, sheetPxW, sheetPxH);
+  ctx.restore();
 
   ctx.fillStyle = "#9aa4b8";
   ctx.strokeStyle = "#485164";
   ctx.font = "10px system-ui, sans-serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  for (let i = 0; i <= Math.floor(payload.sheet_w); i++) {
-    const x = ox + i * pxPerIn;
+  const subStep = pxPerIn >= 95 ? 0.25 : pxPerIn >= 48 ? 0.5 : 1;
+  for (let v = 0; v <= payload.sheet_w + 1e-6; v += subStep) {
+    const isWhole = Math.abs(v - Math.round(v)) < 1e-4;
+    const x = ox + v * pxPerIn;
+    if (x < -10 || x > cssW + 10) continue;
     ctx.beginPath();
-    ctx.moveTo(x, oy - 6);
+    ctx.moveTo(x, oy - (isWhole ? 6 : 3.5));
     ctx.lineTo(x, oy);
     ctx.stroke();
-    if (i > 0 && pxPerIn >= 18) ctx.fillText(`${i}"`, x, oy - 14);
+    if (isWhole && v > 0 && pxPerIn >= 18) ctx.fillText(`${Math.round(v)}"`, x, oy - 14);
   }
   ctx.textAlign = "right";
-  for (let i = 0; i <= Math.floor(payload.sheet_h); i++) {
-    const y = toY(i);
+  for (let v = 0; v <= payload.sheet_h + 1e-6; v += subStep) {
+    const isWhole = Math.abs(v - Math.round(v)) < 1e-4;
+    const y = toY(v);
+    if (y < -10 || y > cssH + 10) continue;
     ctx.beginPath();
-    ctx.moveTo(ox - 6, y);
+    ctx.moveTo(ox - (isWhole ? 6 : 3.5), y);
     ctx.lineTo(ox, y);
     ctx.stroke();
-    if (i > 0 && pxPerIn >= 18) ctx.fillText(`${i}"`, ox - 8, y);
+    if (isWhole && v > 0 && pxPerIn >= 18) ctx.fillText(`${Math.round(v)}"`, ox - 8, y);
   }
 
   ctx.strokeStyle = "rgba(0,0,0,0.06)";
@@ -2722,15 +2818,65 @@ function bindEvents() {
     });
   });
 
-  // Canvas interaction: drag on any label to pan its photo; quick click assigns/skips slot
+  // Canvas interaction:
+  // - When zoomed in (>100%) or middle-dragging: drag pans the zoomed sheet smoothly.
+  // - At 100% Fit: drag on a label pans its photo; quick click assigns/skips slot.
+  // - Pinch / Cmd+Scroll / Ctrl+Scroll zooms smoothly anchored under the cursor (100%..800%).
+  // - Double-click a sticker zooms straight into it (double-click again to return to 100%).
   const canvas = $("sheetCanvas");
   let sheetDrag = null;
+  let viewPan = null;
   let suppressNextClick = false;
 
+  canvas.addEventListener("wheel", (e) => {
+    if (!state.layout) return;
+    const rect = canvas.getBoundingClientRect();
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      const factor = Math.exp(-e.deltaY * 0.0085);
+      zoomCanvasTo(state.canvasZoom * factor, px, py);
+    } else if (state.canvasZoom > 1.01) {
+      e.preventDefault();
+      state.canvasPanX -= e.deltaX;
+      state.canvasPanY -= e.deltaY;
+      drawSheet();
+    }
+  }, { passive: false });
+
+  let clickTimer = null;
+  canvas.addEventListener("dblclick", (e) => {
+    clearTimeout(clickTimer);
+    clickTimer = null;
+    if (!state.layout) return;
+    const idx = hitTestSlot(e);
+    if (idx >= 0) {
+      focusSlotZoom(state.layout.slots[idx]);
+    } else if (state.canvasZoom > 1.01) {
+      zoomCanvasTo(1);
+    }
+  });
+
   canvas.addEventListener("pointerdown", (e) => {
+    if (!state.layout) return;
+    // Viewport pan when zoomed in (or middle mouse button)
+    if (e.button === 1 || (e.button === 0 && !e.shiftKey && state.canvasZoom > 1.01)) {
+      if (e.button === 1) e.preventDefault();
+      viewPan = {
+        startX: e.clientX,
+        startY: e.clientY,
+        panX: state.canvasPanX,
+        panY: state.canvasPanY,
+        moved: false,
+      };
+      canvas.classList.add("panning");
+      canvas.setPointerCapture(e.pointerId);
+      return;
+    }
     if (e.button !== 0 || e.shiftKey) return;
     const idx = hitTestSlot(e);
-    if (idx === -1 || !state.layout) return;
+    if (idx === -1) return;
     const slot = state.layout.slots[idx];
     if (!slot || !slot.enabled || !slot.art_id) return;
     const tr = getArtTransform(slot.art_id);
@@ -2747,6 +2893,20 @@ function bindEvents() {
   });
 
   canvas.addEventListener("pointermove", (e) => {
+    if (viewPan) {
+      const dx = e.clientX - viewPan.startX;
+      const dy = e.clientY - viewPan.startY;
+      if (!viewPan.moved && Math.hypot(dx, dy) > 4) {
+        viewPan.moved = true;
+        suppressNextClick = true;
+      }
+      if (viewPan.moved) {
+        state.canvasPanX = viewPan.panX + dx;
+        state.canvasPanY = viewPan.panY + dy;
+        drawSheet();
+        return;
+      }
+    }
     if (sheetDrag) {
       const dx = e.clientX - sheetDrag.startX;
       const dy = e.clientY - sheetDrag.startY;
@@ -2780,8 +2940,15 @@ function bindEvents() {
     }
   });
 
-  canvas.addEventListener("pointerup", () => { sheetDrag = null; });
-  canvas.addEventListener("pointercancel", () => { sheetDrag = null; });
+  const endCanvasPointer = () => {
+    sheetDrag = null;
+    if (viewPan) {
+      viewPan = null;
+      canvas.classList.remove("panning");
+    }
+  };
+  canvas.addEventListener("pointerup", endCanvasPointer);
+  canvas.addEventListener("pointercancel", endCanvasPointer);
 
   canvas.addEventListener("mouseleave", () => {
     if (state.hoverSlot !== -1) {
@@ -2794,19 +2961,34 @@ function bindEvents() {
       suppressNextClick = false;
       return;
     }
+    if (e.detail > 1) {
+      clearTimeout(clickTimer);
+      clickTimer = null;
+      return;
+    }
     const idx = hitTestSlot(e);
     if (idx === -1) return;
-    if (e.shiftKey) {
-      if (state.disabledIndices.has(idx)) state.disabledIndices.delete(idx);
-      else state.disabledIndices.add(idx);
-    } else if (state.activeArtId) {
-      if (state.disabledIndices.has(idx)) state.disabledIndices.delete(idx);
-      state.slotArtMap[String(idx)] = state.activeArtId;
-    } else {
-      if (state.disabledIndices.has(idx)) state.disabledIndices.delete(idx);
-      else state.disabledIndices.add(idx);
-    }
-    scheduleLayout(false);
+    const isShift = e.shiftKey;
+    clearTimeout(clickTimer);
+    clickTimer = setTimeout(() => {
+      clickTimer = null;
+      if (isShift) {
+        if (state.disabledIndices.has(idx)) state.disabledIndices.delete(idx);
+        else state.disabledIndices.add(idx);
+        scheduleLayout(false);
+        return;
+      }
+      // While zoomed in (>100%) to inspect cut lines, avoid accidentally overwriting a slot's artwork on stray clicks
+      if (state.canvasZoom > 1.01) return;
+      if (state.activeArtId) {
+        if (state.disabledIndices.has(idx)) state.disabledIndices.delete(idx);
+        state.slotArtMap[String(idx)] = state.activeArtId;
+      } else {
+        if (state.disabledIndices.has(idx)) state.disabledIndices.delete(idx);
+        else state.disabledIndices.add(idx);
+      }
+      scheduleLayout(false);
+    }, 210);
   });
   canvas.addEventListener("contextmenu", (e) => {
     const idx = hitTestSlot(e);
@@ -3066,10 +3248,7 @@ function bindEvents() {
     $("btnLayerCuts")?.setAttribute("aria-pressed", String(state.layers.cuts));
     $("btnLayerBold")?.setAttribute("aria-pressed", String(state.layers.boldCuts));
     $("btnLayerMarks")?.setAttribute("aria-pressed", String(state.layers.marks));
-    layerBar.querySelectorAll("[data-canvas-zoom]").forEach((btn) => {
-      const z = parseFloat(btn.dataset.canvasZoom || "1");
-      btn.setAttribute("aria-pressed", String(Math.abs(z - state.canvasZoom) < 0.01));
-    });
+    syncZoomReadout();
   };
 
   if (layerBar) {
@@ -3096,13 +3275,9 @@ function bindEvents() {
       syncLayerToolbarUI();
       drawSheet();
     });
-    layerBar.querySelectorAll("[data-canvas-zoom]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.canvasZoom = parseFloat(btn.dataset.canvasZoom || "1") || 1;
-        syncLayerToolbarUI();
-        drawSheet();
-      });
-    });
+    $("btnZoomOut")?.addEventListener("click", () => zoomCanvasTo(state.canvasZoom / 1.35));
+    $("btnZoomIn")?.addEventListener("click", () => zoomCanvasTo(state.canvasZoom * 1.35));
+    $("btnZoomReset")?.addEventListener("click", () => zoomCanvasTo(1));
 
     // Roving-tabindex fallback ONLY when native focusgroup is unsupported
     if (!("focusGroup" in HTMLElement.prototype)) {
@@ -3131,7 +3306,7 @@ function bindEvents() {
     syncLayerToolbarUI();
   }
 
-  // Quick inspection keyboard shortcuts (H = Full/Dim/Hide artwork, B = Bold cuts, C = Toggle cuts)
+  // Quick inspection keyboard shortcuts (H = Full/Dim/Hide art, B = Bold cuts, C = Toggle cuts, +/-/0 = Zoom)
   document.addEventListener("keydown", (e) => {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const tag = (e.target?.tagName || "").toLowerCase();
@@ -3152,6 +3327,15 @@ function bindEvents() {
       state.layers.cuts = !state.layers.cuts;
       syncLayerToolbarUI();
       drawSheet();
+    } else if (e.key === "+" || e.key === "=") {
+      e.preventDefault();
+      zoomCanvasTo(state.canvasZoom * 1.35);
+    } else if (e.key === "-" || e.key === "_") {
+      e.preventDefault();
+      zoomCanvasTo(state.canvasZoom / 1.35);
+    } else if (e.key === "0") {
+      e.preventDefault();
+      zoomCanvasTo(1);
     }
   });
 }

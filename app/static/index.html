@@ -15,7 +15,7 @@
     } catch {}
   </script>
   <title>PXL Print &amp; Cut</title>
-  <link rel="stylesheet" href="/static/styles.css?v=11">
+  <link rel="stylesheet" href="/static/styles.css?v=12">
 </head>
 <body>
   <header class="topbar">
@@ -541,9 +541,9 @@
           </div>
           <span class="tb-sep" role="separator" aria-orientation="vertical"></span>
           <div class="layer-group" role="group" aria-label="Canvas zoom">
-            <button type="button" class="layer-btn" data-canvas-zoom="1" aria-pressed="true" title="Fit whole sheet">Fit</button>
-            <button type="button" class="layer-btn" data-canvas-zoom="1.75" aria-pressed="false" title="Zoom 1.75x to inspect cut contours">1.75&times;</button>
-            <button type="button" class="layer-btn" data-canvas-zoom="2.5" aria-pressed="false" title="Zoom 2.5x for close cut-line inspection">2.5&times;</button>
+            <button type="button" class="layer-btn" id="btnZoomOut" aria-label="Zoom out" title="Zoom out (-)">&minus;</button>
+            <button type="button" class="layer-btn zoom-readout" id="btnZoomReset" title="Reset zoom to fit sheet (0)">100%</button>
+            <button type="button" class="layer-btn" id="btnZoomIn" aria-label="Zoom in" title="Zoom in (+)">+</button>
           </div>
         </div>
       </div>
@@ -553,7 +553,7 @@
       </div>
 
       <div class="canvas-footer">
-        <kbd>H</kbd> cycle artwork (Full/Dim/Hide) &middot; <kbd>B</kbd> bold cut lines &middot; <kbd>C</kbd> toggle cuts &middot; Drag label to pan &middot; Click slot to assign &middot; Shift+Click to skip
+        <kbd>+</kbd>/<kbd>-</kbd> or Pinch / <kbd>⌘</kbd>+Scroll to zoom (up to 800%) &middot; Double-click a sticker to inspect &middot; Drag to pan when zoomed &middot; <kbd>H</kbd> Full/Dim/Hide art &middot; <kbd>B</kbd> Bold cuts
       </div>
     </section>
   </main>
@@ -783,6 +783,6 @@
   <iframe id="browserPrintFrame" class="hidden" title="Browser Print Frame"></iframe>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=14"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>

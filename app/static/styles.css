@@ -1018,6 +1018,12 @@ input[type="range"] {
   border-color: var(--step-shape);
 }
 
+.layer-btn.zoom-readout {
+  min-inline-size: 46px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
 .tb-sep {
   display: inline-block;
   align-self: stretch;
@@ -1066,16 +1072,12 @@ input[type="range"] {
   min-height: 0;
   display: grid;
   place-items: center;
-  background: var(--surface-2);
+  background: #1c212b;
   border: 1px solid var(--border);
   border-radius: 12px;
-  padding: 0.85rem;
+  padding: 0.45rem;
   overflow: hidden;
-}
-
-.canvas-wrap.zoomed {
-  overflow: auto;
-  place-items: start center;
+  touch-action: none;
 }
 
 .canvas-footer {
@@ -1099,8 +1101,15 @@ input[type="range"] {
 #sheetCanvas {
   display: block;
   cursor: pointer;
-  border-radius: 4px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.22);
+  border-radius: 8px;
+}
+
+#sheetCanvas.can-pan {
+  cursor: grab;
+}
+
+#sheetCanvas.panning {
+  cursor: grabbing;
 }
 
 /* Modals */
