@@ -34,6 +34,14 @@ const state = {
   printQueueTimer: null,
   seenJobStatus: {},
   lastAutoJobName: null,
+  // Canvas layer inspection & zoom state
+  layers: {
+    artView: "full", // "full" | "dim" | "hide"
+    cuts: true,
+    boldCuts: false,
+    marks: true,
+  },
+  canvasZoom: 1,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -357,10 +365,52 @@ function drawSheet() {
   const availH = Math.max(240, rect.height - 30);
 
   const rulerPad = 24;
-  const pxPerIn = Math.min(
+  const fitPxPerIn = Math.min(
     (availW - rulerPad) / payload.sheet_w,
     (availH - rulerPad) / payload.sheet_h
   );
+  const zoom = Number(state.canvasZoom || 1);
+  wrap.classList.toggle("zoomed", zoom > 1.01);
+  const pxPerIn = fitPxPerIn * zoom;
+
+  const layers = state.layers || { artView: "full", cuts: true, boldCuts: false, marks: true };
+  const artView = layers.artView || "full";
+  const showCuts = layers.cuts !== false;
+  const boldCuts = Boolean(layers.boldCuts);
+  const showMarks = layers.marks !== false;
+
+  const strokeCutPath = (isHover, isCustom, isOuterCard = false) => {
+    const baseW = isHover
+      ? 2.6
+      : boldCuts
+        ? (isOuterCard ? 2.4 : 2.8)
+        : artView === "hide"
+          ? (isOuterCard ? 1.8 : 2.1)
+          : (isCustom ? 1.65 : (isOuterCard ? 1.45 : 1.25));
+    const mainColor = isHover
+      ? "#f97316"
+      : artView === "hide"
+        ? (isOuterCard ? "#0369a1" : "#0284c7")
+        : boldCuts
+          ? "#00e5ff"
+          : "#06b6d4";
+
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+
+    // Draw a crisp contrast halo under bold or dimmed-artwork cut lines so cyan never vanishes against cream or charcoal
+    if (boldCuts || (artView === "dim" && !isHover)) {
+      ctx.save();
+      ctx.strokeStyle = artView === "hide" ? "rgba(2, 132, 199, 0.22)" : "rgba(15, 23, 42, 0.88)";
+      ctx.lineWidth = baseW + (boldCuts ? 2.6 : 1.5);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.strokeStyle = mainColor;
+    ctx.lineWidth = baseW;
+    ctx.stroke();
+  };
 
   const cssW = Math.round(payload.sheet_w * pxPerIn + rulerPad);
   const cssH = Math.round(payload.sheet_h * pxPerIn + rulerPad);
@@ -428,7 +478,7 @@ function drawSheet() {
   }
 
   // Top Matless Roller Band (Amber)
-  if (payload.top_band > 0.01) {
+  if (showMarks && payload.top_band > 0.01) {
     const bandH = payload.top_band * pxPerIn;
     ctx.save();
     ctx.beginPath();
@@ -469,7 +519,7 @@ function drawSheet() {
 
   // Split Gutters & Trim Lines (Rose)
   const sr = layout.split;
-  if (sr && (sr.horiz_cuts.length || sr.vert_cuts.length)) {
+  if (showMarks && sr && (sr.horiz_cuts.length || sr.vert_cuts.length)) {
     const gPx = (sr.gutter_in || 0) * pxPerIn;
     ctx.save();
     for (const yIn of sr.horiz_cuts) {
@@ -562,42 +612,58 @@ function drawSheet() {
     }
 
     const art = state.artworks.find((a) => a.id === slot.art_id);
-    if (art && art.img && art.img.complete) {
-      const tr = getArtTransform(art.id);
+    if (artView !== "hide") {
+      if (art && art.img && art.img.complete) {
+        const tr = getArtTransform(art.id);
+        ctx.save();
+        traceShape(ctx, clipShape, cx, cy, bw, bh, br, clipShape === "custom" ? customLoops : null, unrotW, unrotH, slot.rotated);
+        ctx.clip();
+        if (artView === "dim") ctx.globalAlpha = 0.24;
+
+        ctx.translate(cx, cy);
+        if (slot.rotated) ctx.rotate(-Math.PI / 2);
+
+        const targetW = slot.rotated ? bh : bw;
+        const targetH = slot.rotated ? bw : bh;
+        const offX = (tr.pan_x || 0) * targetW;
+        const offY = (tr.pan_y || 0) * targetH;
+        ctx.translate(offX, offY);
+
+        if (tr.rotation) ctx.rotate((tr.rotation * Math.PI) / 180);
+
+        const iw = art.img.naturalWidth || 1;
+        const ih = art.img.naturalHeight || 1;
+        const effIw = (tr.rotation % 180 !== 0) ? ih : iw;
+        const effIh = (tr.rotation % 180 !== 0) ? iw : ih;
+        const s =
+          (tr.fit === "contain"
+            ? Math.min(targetW / effIw, targetH / effIh)
+            : Math.max(targetW / effIw, targetH / effIh)) * (tr.zoom || 1.0);
+        ctx.drawImage(art.img, (-iw * s) / 2, (-ih * s) / 2, iw * s, ih * s);
+        ctx.restore();
+      } else {
+        ctx.save();
+        traceShape(ctx, clipShape, cx, cy, bw, bh, br, clipShape === "custom" ? customLoops : null, unrotW, unrotH, slot.rotated);
+        ctx.fillStyle = "rgba(8, 145, 178, 0.08)";
+        ctx.fill();
+        ctx.restore();
+      }
+    } else if (art && pxPerIn >= 22) {
+      // Subtle slot name watermark when artwork is hidden so you know which design each cut path belongs to
       ctx.save();
-      traceShape(ctx, clipShape, cx, cy, bw, bh, br, clipShape === "custom" ? customLoops : null, unrotW, unrotH, slot.rotated);
-      ctx.clip();
-
-      ctx.translate(cx, cy);
-      if (slot.rotated) ctx.rotate(-Math.PI / 2);
-
-      const targetW = slot.rotated ? bh : bw;
-      const targetH = slot.rotated ? bw : bh;
-      const offX = (tr.pan_x || 0) * targetW;
-      const offY = (tr.pan_y || 0) * targetH;
-      ctx.translate(offX, offY);
-
-      if (tr.rotation) ctx.rotate((tr.rotation * Math.PI) / 180);
-
-      const iw = art.img.naturalWidth || 1;
-      const ih = art.img.naturalHeight || 1;
-      const effIw = (tr.rotation % 180 !== 0) ? ih : iw;
-      const effIh = (tr.rotation % 180 !== 0) ? iw : ih;
-      const s =
-        (tr.fit === "contain"
-          ? Math.min(targetW / effIw, targetH / effIh)
-          : Math.max(targetW / effIw, targetH / effIh)) * (tr.zoom || 1.0);
-      ctx.drawImage(art.img, (-iw * s) / 2, (-ih * s) / 2, iw * s, ih * s);
-      ctx.restore();
-    } else {
-      ctx.save();
-      traceShape(ctx, clipShape, cx, cy, bw, bh, br, clipShape === "custom" ? customLoops : null, unrotW, unrotH, slot.rotated);
-      ctx.fillStyle = "rgba(8, 145, 178, 0.08)";
-      ctx.fill();
+      ctx.fillStyle = "rgba(100, 116, 139, 0.52)";
+      const fs = Math.max(8, Math.min(11, Math.round(Math.min(w, h) * 0.11)));
+      ctx.font = `600 ${fs}px system-ui, sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const rawName = String(art.name || "").replace(/\.[^.]+$/, "");
+      const maxChars = Math.max(6, Math.floor((w - 10) / (fs * 0.58)));
+      const labelTxt = rawName.length > maxChars ? rawName.slice(0, maxChars - 1) + "…" : rawName;
+      ctx.fillText(labelTxt, cx, cy);
       ctx.restore();
     }
 
-    if (bleedPx > 0.8) {
+    if (showMarks && bleedPx > 0.8) {
       ctx.save();
       traceShape(ctx, clipShape, cx, cy, bw, bh, br, clipShape === "custom" ? customLoops : null, unrotW, unrotH, slot.rotated);
       ctx.strokeStyle = "rgba(239, 68, 68, 0.45)";
@@ -611,18 +677,18 @@ function drawSheet() {
     if (payload.shape === "custom" && payload.kiss_cut_card) {
       ctx.save();
       if (payload.cut_outer_card) {
-        const insetPx = Math.max(0, (payload.outer_card_inset_mm / 25.4) * pxPerIn);
-        const ow = Math.max(2, w - 2 * insetPx);
-        const oh = Math.max(2, h - 2 * insetPx);
-        const orad = (payload.outer_card_radius || 0) * pxPerIn;
-        const oshape = orad > 0.5 ? "rounded_rect" : "rect";
-        traceShape(ctx, oshape, cx, cy, ow, oh, orad);
-        ctx.strokeStyle = state.hoverSlot === slot.index ? "#f97316" : "#06b6d4";
-        ctx.lineWidth = state.hoverSlot === slot.index ? 2.2 : 1.45;
-        ctx.stroke();
-      } else {
-        ctx.strokeStyle = "rgba(148, 163, 184, 0.65)";
-        ctx.lineWidth = 0.8;
+        if (showCuts) {
+          const insetPx = Math.max(0, (payload.outer_card_inset_mm / 25.4) * pxPerIn);
+          const ow = Math.max(2, w - 2 * insetPx);
+          const oh = Math.max(2, h - 2 * insetPx);
+          const orad = (payload.outer_card_radius || 0) * pxPerIn;
+          const oshape = orad > 0.5 ? "rounded_rect" : "rect";
+          traceShape(ctx, oshape, cx, cy, ow, oh, orad);
+          strokeCutPath(state.hoverSlot === slot.index, false, true);
+        }
+      } else if (showMarks || artView === "hide") {
+        ctx.strokeStyle = artView === "hide" ? "rgba(148, 163, 184, 0.72)" : "rgba(148, 163, 184, 0.65)";
+        ctx.lineWidth = 0.9;
         ctx.setLineDash([3, 3]);
         ctx.strokeRect(cx - w / 2, cy - h / 2, w, h);
         ctx.setLineDash([]);
@@ -630,51 +696,53 @@ function drawSheet() {
       ctx.restore();
     }
 
-    ctx.save();
-    traceShape(ctx, payload.shape, cx, cy, w, h, radiusPx, customLoops, unrotW, unrotH, slot.rotated);
-    ctx.strokeStyle = state.hoverSlot === slot.index ? "#f97316" : "#06b6d4";
-    ctx.lineWidth = state.hoverSlot === slot.index ? 2.4 : (payload.shape === "custom" ? 1.65 : 1.25);
-    ctx.stroke();
-    ctx.restore();
+    if (showCuts) {
+      ctx.save();
+      traceShape(ctx, payload.shape, cx, cy, w, h, radiusPx, customLoops, unrotW, unrotH, slot.rotated);
+      strokeCutPath(state.hoverSlot === slot.index, payload.shape === "custom", false);
+      ctx.restore();
+    }
   }
 
   // 7mm x 1mm Black L-marks
-  const m = layout.marks;
-  const arm = (payload.mark_length_mm / 25.4) * pxPerIn;
-  const thick = Math.max(1.5, (payload.mark_stroke_mm / 25.4) * pxPerIn);
-  const half = thick / 2;
+  if (showMarks) {
+    const m = layout.marks;
+    const arm = (payload.mark_length_mm / 25.4) * pxPerIn;
+    const thick = Math.max(1.5, (payload.mark_stroke_mm / 25.4) * pxPerIn);
+    const half = thick / 2;
 
-  const mx0 = toX(m.left);
-  const mx1 = toX(m.right);
-  const my0 = toY(m.bottom);
-  const my1 = toY(m.top);
+    const mx0 = toX(m.left);
+    const mx1 = toX(m.right);
+    const my0 = toY(m.bottom);
+    const my1 = toY(m.top);
 
-  ctx.fillStyle = "#000000";
-  ctx.fillRect(mx0 - half, my0 - half, arm + half, thick);
-  ctx.fillRect(mx0 - half, my0 - arm, thick, arm + half);
-  ctx.fillRect(mx1 - arm, my0 - half, arm + half, thick);
-  ctx.fillRect(mx1 - half, my0 - arm, thick, arm + half);
-  ctx.fillRect(mx1 - arm, my1 - half, arm + half, thick);
-  ctx.fillRect(mx1 - half, my1 - half, thick, arm + half);
-  ctx.fillRect(mx0 - half, my1 - half, arm + half, thick);
-  ctx.fillRect(mx0 - half, my1 - half, thick, arm + half);
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(mx0 - half, my0 - half, arm + half, thick);
+    ctx.fillRect(mx0 - half, my0 - arm, thick, arm + half);
+    ctx.fillRect(mx1 - arm, my0 - half, arm + half, thick);
+    ctx.fillRect(mx1 - half, my0 - arm, thick, arm + half);
+    ctx.fillRect(mx1 - arm, my1 - half, arm + half, thick);
+    ctx.fillRect(mx1 - half, my1 - half, thick, arm + half);
+    ctx.fillRect(mx0 - half, my1 - half, arm + half, thick);
+    ctx.fillRect(mx0 - half, my1 - half, thick, arm + half);
 
-  const triW = (2.4 / 25.4) * pxPerIn;
-  const triH = (2.0 / 25.4) * pxPerIn;
-  const tx = mx0 + (3.5 / 25.4) * pxPerIn;
-  const ty = my0 + half + (1.8 / 25.4) * pxPerIn;
-  ctx.beginPath();
-  ctx.moveTo(tx, ty);
-  ctx.lineTo(tx - triW / 2, ty + triH);
-  ctx.lineTo(tx + triW / 2, ty + triH);
-  ctx.closePath();
-  ctx.fill();
+    const triW = (2.4 / 25.4) * pxPerIn;
+    const triH = (2.0 / 25.4) * pxPerIn;
+    const tx = mx0 + (3.5 / 25.4) * pxPerIn;
+    const ty = my0 + half + (1.8 / 25.4) * pxPerIn;
+    ctx.beginPath();
+    ctx.moveTo(tx, ty);
+    ctx.lineTo(tx - triW / 2, ty + triH);
+    ctx.lineTo(tx + triW / 2, ty + triH);
+    ctx.closePath();
+    ctx.fill();
 
-  ctx.strokeStyle = "rgba(0,0,0,0.16)";
-  ctx.lineWidth = 0.75;
-  ctx.setLineDash([4, 4]);
-  ctx.strokeRect(mx0, my1, mx1 - mx0, my0 - my1);
-  ctx.setLineDash([]);
+    ctx.strokeStyle = "rgba(0,0,0,0.16)";
+    ctx.lineWidth = 0.75;
+    ctx.setLineDash([4, 4]);
+    ctx.strokeRect(mx0, my1, mx1 - mx0, my0 - my1);
+    ctx.setLineDash([]);
+  }
 
   drawCropPreview();
 }
@@ -2987,6 +3055,105 @@ function bindEvents() {
 
   $("btnRawDownload").addEventListener("click", () => handleRawPlt(true));
   $("btnRawSend").addEventListener("click", () => handleRawPlt(false));
+
+  // Canvas Layers & Cut-Line Inspector Toolbar
+  const layerBar = $("layerToolbar");
+  const syncLayerToolbarUI = () => {
+    if (!layerBar) return;
+    layerBar.querySelectorAll("[data-art-view]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.artView === state.layers.artView));
+    });
+    $("btnLayerCuts")?.setAttribute("aria-pressed", String(state.layers.cuts));
+    $("btnLayerBold")?.setAttribute("aria-pressed", String(state.layers.boldCuts));
+    $("btnLayerMarks")?.setAttribute("aria-pressed", String(state.layers.marks));
+    layerBar.querySelectorAll("[data-canvas-zoom]").forEach((btn) => {
+      const z = parseFloat(btn.dataset.canvasZoom || "1");
+      btn.setAttribute("aria-pressed", String(Math.abs(z - state.canvasZoom) < 0.01));
+    });
+  };
+
+  if (layerBar) {
+    layerBar.querySelectorAll("[data-art-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.layers.artView = btn.dataset.artView;
+        syncLayerToolbarUI();
+        drawSheet();
+      });
+    });
+    $("btnLayerCuts")?.addEventListener("click", () => {
+      state.layers.cuts = !state.layers.cuts;
+      syncLayerToolbarUI();
+      drawSheet();
+    });
+    $("btnLayerBold")?.addEventListener("click", () => {
+      state.layers.boldCuts = !state.layers.boldCuts;
+      if (state.layers.boldCuts && !state.layers.cuts) state.layers.cuts = true;
+      syncLayerToolbarUI();
+      drawSheet();
+    });
+    $("btnLayerMarks")?.addEventListener("click", () => {
+      state.layers.marks = !state.layers.marks;
+      syncLayerToolbarUI();
+      drawSheet();
+    });
+    layerBar.querySelectorAll("[data-canvas-zoom]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.canvasZoom = parseFloat(btn.dataset.canvasZoom || "1") || 1;
+        syncLayerToolbarUI();
+        drawSheet();
+      });
+    });
+
+    // Roving-tabindex fallback ONLY when native focusgroup is unsupported
+    if (!("focusGroup" in HTMLElement.prototype)) {
+      const items = Array.from(layerBar.querySelectorAll("button"));
+      items.forEach((b, i) => { b.tabIndex = i ? -1 : 0; });
+      layerBar.addEventListener("focusin", ({ target }) => {
+        if (items.includes(target)) {
+          items.forEach((b) => { b.tabIndex = b === target ? 0 : -1; });
+        }
+      });
+      layerBar.addEventListener("keydown", (e) => {
+        const idx = items.indexOf(document.activeElement);
+        if (idx < 0) return;
+        const rtl = getComputedStyle(layerBar).direction === "rtl";
+        let next = -1;
+        if (e.key === "ArrowRight") next = (idx + (rtl ? -1 : 1) + items.length) % items.length;
+        else if (e.key === "ArrowLeft") next = (idx + (rtl ? 1 : -1) + items.length) % items.length;
+        else if (e.key === "Home") next = 0;
+        else if (e.key === "End") next = items.length - 1;
+        if (next >= 0) {
+          e.preventDefault();
+          items[next].focus();
+        }
+      });
+    }
+    syncLayerToolbarUI();
+  }
+
+  // Quick inspection keyboard shortcuts (H = Full/Dim/Hide artwork, B = Bold cuts, C = Toggle cuts)
+  document.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const tag = (e.target?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select" || e.target?.isContentEditable) return;
+    if (document.querySelector("dialog[open]")) return;
+    const k = e.key.toLowerCase();
+    if (k === "h") {
+      const order = ["full", "dim", "hide"];
+      state.layers.artView = order[(order.indexOf(state.layers.artView) + 1) % order.length];
+      syncLayerToolbarUI();
+      drawSheet();
+    } else if (k === "b") {
+      state.layers.boldCuts = !state.layers.boldCuts;
+      if (state.layers.boldCuts) state.layers.cuts = true;
+      syncLayerToolbarUI();
+      drawSheet();
+    } else if (k === "c") {
+      state.layers.cuts = !state.layers.cuts;
+      syncLayerToolbarUI();
+      drawSheet();
+    }
+  });
 }
 
 bindEvents();

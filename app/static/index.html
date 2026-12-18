@@ -15,7 +15,7 @@
     } catch {}
   </script>
   <title>PXL Print &amp; Cut</title>
-  <link rel="stylesheet" href="/static/styles.css?v=10">
+  <link rel="stylesheet" href="/static/styles.css?v=11">
 </head>
 <body>
   <header class="topbar">
@@ -516,11 +516,35 @@
     <section class="canvas-stage">
       <div class="canvas-toolbar">
         <div class="canvas-meta" id="canvasMeta">Loading sheet layout…</div>
-        <div class="canvas-legend" aria-label="Canvas color legend">
-          <span class="legend-item"><i class="swatch sw-paper"></i>Roller Band</span>
-          <span class="legend-item"><i class="swatch sw-shape"></i>Cut Line</span>
-          <span class="legend-item"><i class="swatch sw-split"></i>Trim Split</span>
-          <span class="legend-item"><i class="swatch sw-marks"></i>7mm L-Marks</span>
+        <div
+          id="layerToolbar"
+          class="layer-toolbar"
+          role="toolbar"
+          focusgroup="toolbar wrap"
+          aria-label="Canvas layers and cut-line inspection"
+          aria-controls="sheetCanvas"
+        >
+          <div class="layer-group" role="group" aria-label="Artwork layer">
+            <button type="button" class="layer-btn" data-art-view="full" aria-pressed="true" title="Show full artwork (H to cycle)">Art: Full</button>
+            <button type="button" class="layer-btn" data-art-view="dim" aria-pressed="false" title="Fade artwork to 24% so cut lines stand out (H to cycle)">Dim</button>
+            <button type="button" class="layer-btn" data-art-view="hide" aria-pressed="false" title="Hide artwork to inspect cut lines only (H to cycle)">Hide</button>
+          </div>
+          <span class="tb-sep" role="separator" aria-orientation="vertical"></span>
+          <div class="layer-group" role="group" aria-label="Overlay layers">
+            <button type="button" class="layer-btn" id="btnLayerCuts" aria-pressed="true" title="Toggle cyan cut lines (C)">
+              <i class="swatch sw-shape" aria-hidden="true"></i>Cuts
+            </button>
+            <button type="button" class="layer-btn" id="btnLayerBold" aria-pressed="false" title="High-contrast thick cut lines with halo (B)">Bold</button>
+            <button type="button" class="layer-btn" id="btnLayerMarks" aria-pressed="true" title="Toggle registration L-marks, roller band &amp; trim guides">
+              <i class="swatch sw-marks" aria-hidden="true"></i>Marks
+            </button>
+          </div>
+          <span class="tb-sep" role="separator" aria-orientation="vertical"></span>
+          <div class="layer-group" role="group" aria-label="Canvas zoom">
+            <button type="button" class="layer-btn" data-canvas-zoom="1" aria-pressed="true" title="Fit whole sheet">Fit</button>
+            <button type="button" class="layer-btn" data-canvas-zoom="1.75" aria-pressed="false" title="Zoom 1.75x to inspect cut contours">1.75&times;</button>
+            <button type="button" class="layer-btn" data-canvas-zoom="2.5" aria-pressed="false" title="Zoom 2.5x for close cut-line inspection">2.5&times;</button>
+          </div>
         </div>
       </div>
 
@@ -529,7 +553,7 @@
       </div>
 
       <div class="canvas-footer">
-        Drag on a label to pan/frame photo &middot; Click slot to assign active artwork &middot; Shift+Click or Right-click to skip
+        <kbd>H</kbd> cycle artwork (Full/Dim/Hide) &middot; <kbd>B</kbd> bold cut lines &middot; <kbd>C</kbd> toggle cuts &middot; Drag label to pan &middot; Click slot to assign &middot; Shift+Click to skip
       </div>
     </section>
   </main>
@@ -759,6 +783,6 @@
   <iframe id="browserPrintFrame" class="hidden" title="Browser Print Frame"></iframe>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=13"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>
