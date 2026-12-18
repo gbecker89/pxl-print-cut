@@ -429,13 +429,31 @@ def trace_contour_from_image(
         mask_img = Image.frombytes("L", (tw, th), bytes(raw_mask))
         mask_img = _morph_open(mask_img, 1)
     elif eff_mode == "light_on_dark":
-        # Emblem with bright edge/body on a dark background (e.g. collector sticker card!)
-        gray = rgba.convert("L")
-        gb = gray.tobytes()
-        raw_mask = bytearray(255 if v >= thr else 0 for v in gb)
+        # Emblem with bright edge/body or vivid color on a dark neutral background
+        # (e.g. collector sticker card with dark charcoal field, gray halftone dots & corner marks).
+        # Including RGB chroma prevents dark vivid art (like purple belts/tires) from dropping out
+        # while strictly rejecting neutral gray background texture & corner brackets.
+        rgb = rgba.convert("RGB")
+        rb = rgb.tobytes()
+        raw_mask = bytearray(tw * th)
+        chroma_thr = 45
+        for i in range(tw * th):
+            off = i * 3
+            r = rb[off]
+            g = rb[off + 1]
+            b = rb[off + 2]
+            lum = (77 * r + 150 * g + 29 * b) >> 8
+            if lum >= thr:
+                raw_mask[i] = 255
+            elif lum >= 35:
+                mx = r if r >= g and r >= b else (g if g >= b else b)
+                mn = r if r <= g and r <= b else (g if g <= b else b)
+                if (mx - mn) >= chroma_thr:
+                    raw_mask[i] = 255
         mask_img = Image.frombytes("L", (tw, th), bytes(raw_mask))
-        # Open radius 2 erases thin 1-2px decorative corner brackets & subtle halftone dots
-        mask_img = _morph_open(mask_img, 2)
+        # Open radius 1 erases 1px specks & thin decorative corner marks without erasing 2-4px sticker borders;
+        # close radius 2 bridges narrow dark creases inside the emblem without bridging to outer card bars.
+        mask_img = _morph_open(mask_img, 1)
         mask_img = _morph_close(mask_img, 2)
     else:
         # dark_on_light: colored/dark emblem on a light/white background
@@ -467,7 +485,7 @@ def trace_contour_from_image(
             if max(dr, dg, db) >= dist_thr:
                 raw_mask[i] = 255
         mask_img = Image.frombytes("L", (tw, th), bytes(raw_mask))
-        mask_img = _morph_open(mask_img, 2)
+        mask_img = _morph_open(mask_img, 1)
         mask_img = _morph_close(mask_img, 2)
 
     # Select foreground component(s)
