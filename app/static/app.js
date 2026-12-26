@@ -2447,6 +2447,7 @@ function bindEvents() {
   });
   dz.addEventListener("dragover", (e) => {
     e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
     dz.classList.add("dragover");
   });
   dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
@@ -2455,12 +2456,18 @@ function bindEvents() {
     e.stopPropagation();
     dz.classList.remove("dragover");
     const dropped = extractDroppedFiles(e.dataTransfer);
-    if (dropped.length) uploadFiles(dropped);
+    if (dropped.length) {
+      uploadFiles(dropped);
+    } else {
+      showToast("Couldn't read a file from that drop — click the upload box to pick the PNG from Finder.", 6000);
+    }
   });
   // Allow dropping artwork files anywhere on the window (not just inside the small box)
   window.addEventListener("dragover", (e) => {
-    if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes("Files")) {
+    const types = e.dataTransfer?.types ? Array.from(e.dataTransfer.types) : [];
+    if (types.includes("Files") || types.includes("public.file-url")) {
       e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
       dz.classList.add("dragover");
     }
   });
@@ -2470,10 +2477,28 @@ function bindEvents() {
   window.addEventListener("drop", (e) => {
     if (e.target && e.target.id === "rawPltFile") return;
     const dropped = extractDroppedFiles(e.dataTransfer);
-    if (!dropped.length) return;
+    const types = e.dataTransfer?.types ? Array.from(e.dataTransfer.types) : [];
+    if (!dropped.length) {
+      if (types.includes("Files") || types.includes("public.file-url") || types.includes("text/uri-list")) {
+        e.preventDefault();
+        dz.classList.remove("dragover");
+        showToast("Couldn't read a file from that drop — click the upload box to pick the PNG from Finder.", 6000);
+      }
+      return;
+    }
     e.preventDefault();
     dz.classList.remove("dragover");
     uploadFiles(dropped);
+  });
+  // Support pasting copied PNG/images directly with Cmd+V / Ctrl+V
+  window.addEventListener("paste", (e) => {
+    const tag = (e.target?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || e.target?.isContentEditable) return;
+    const pasted = extractDroppedFiles(e.clipboardData);
+    if (pasted.length) {
+      e.preventDefault();
+      uploadFiles(pasted);
+    }
   });
 
   // Artwork tray selection, clear tray, and even multi-artwork distribution
