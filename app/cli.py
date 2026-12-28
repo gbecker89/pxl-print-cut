@@ -368,7 +368,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub_set = p_set.add_subparsers(dest="settings_cmd", required=True)
     sub_set.add_parser("get", help="Print current saved defaults.")
     p_set_u = sub_set.add_parser("set", help="Update one or more key=value defaults.")
-    p_set_u.add_argument("pairs", nargs="+", help="key=value pairs (e.g. artwork_dpi=300 top_band=1.5).")
+    p_set_u.add_argument("pairs", nargs="+", help="key=value pairs (e.g. artwork_dpi=300 top_band=0.85).")
 
     # artworks
     p_art = sub.add_parser("artworks", help="Manage uploaded artworks.")

@@ -15,7 +15,7 @@
     } catch {}
   </script>
   <title>PXL Print &amp; Cut</title>
-  <link rel="stylesheet" href="/static/styles.css?v=12">
+  <link rel="stylesheet" href="/static/styles.css?v=13">
 </head>
 <body>
   <header class="topbar">
@@ -179,13 +179,16 @@
           </label>
         </div>
 
-        <label class="range-label">
-          <span>Top Non-Print Roller Band <strong id="topBandVal">1.50"</strong></span>
+        <div class="range-label">
+          <span>
+            <label for="topBand">Top Non-Print Roller Band</label>
+            <strong id="topBandVal">0.85"</strong>
+          </span>
           <div class="range-pair">
-            <input type="range" id="topBandRange" min="0" max="4" step="0.05" value="1.5">
-            <input type="number" id="topBand" value="1.5" step="0.05" min="0" max="6" class="num-mini">
+            <input type="range" id="topBandRange" min="0" max="4" step="0.05" value="0.85" aria-label="Top non-print roller band slider">
+            <input type="number" id="topBand" value="0.85" step="0.01" min="0" max="6" class="num-mini" aria-label="Top non-print roller band in inches">
           </div>
-        </label>
+        </div>
 
         <div class="field-row three-col">
           <label>Left (in)
@@ -294,6 +297,24 @@
           <label id="lblRadiusWrap" class="hidden">Radius (in)
             <input type="number" id="cornerRadius" value="0.25" step="0.05" min="0" max="3">
           </label>
+        </div>
+
+        <div class="yield-scale-box" id="yieldScaleBox">
+          <div class="yield-scale-head">
+            <label for="labelScalePct">Finish Size Scale</label>
+            <span class="yield-scale-base" id="labelScaleBase">Base: 3.10"</span>
+          </div>
+          <div class="yield-scale-row">
+            <button type="button" id="btnScaleDown" class="btn btn-ghost btn-xs" title="Shrink finished label size by 1%">&minus;1%</button>
+            <input type="range" id="labelScaleRange" min="75" max="125" step="0.5" value="100" aria-label="Finished label size scale percent">
+            <div class="pct-input-wrap">
+              <input type="number" id="labelScalePct" value="100" step="0.5" min="50" max="200" class="num-mini" aria-label="Finished label size scale percent">
+              <span class="pct-unit">%</span>
+            </div>
+            <button type="button" id="btnScaleUp" class="btn btn-ghost btn-xs" title="Grow finished label size by 1%">+1%</button>
+            <button type="button" id="btnScaleReset" class="btn btn-ghost btn-xs" title="Reset finished size back to 100% base">100%</button>
+          </div>
+          <div id="yieldSuggestions" class="yield-suggestions" aria-label="Label yield size suggestions"></div>
         </div>
 
         <div class="field-row">
@@ -783,6 +804,6 @@
   <iframe id="browserPrintFrame" class="hidden" title="Browser Print Frame"></iframe>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=16"></script>
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>

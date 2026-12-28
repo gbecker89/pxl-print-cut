@@ -730,15 +730,150 @@ input[type="range"] {
   align-items: center;
 }
 
+.range-label > span label {
+  display: inline;
+  font-size: inherit;
+  font-weight: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
 .range-label strong {
   color: var(--text);
 }
 
 .range-pair {
   display: grid;
-  grid-template-columns: 1fr 66px;
+  grid-template-columns: 1fr 70px;
   gap: 0.48rem;
   align-items: center;
+}
+
+/* Finish Size Scale (%) & Smart Yield Advisor */
+.yield-scale-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.36rem;
+  padding: 0.48rem 0.55rem;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--step-shape) 6%, var(--surface-2));
+  border: 1px solid color-mix(in srgb, var(--step-shape) 24%, var(--border));
+}
+
+.yield-scale-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.72rem;
+}
+
+.yield-scale-head label {
+  display: inline;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.yield-scale-base {
+  font-size: 0.69rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.yield-scale-row {
+  display: grid;
+  grid-template-columns: auto 1fr 62px auto auto;
+  gap: 0.28rem;
+  align-items: center;
+}
+
+.yield-scale-row .btn-xs {
+  padding: 0.18rem 0.36rem;
+  font-size: 0.69rem;
+}
+
+.pct-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.pct-input-wrap input {
+  width: 100%;
+  padding-right: 1.05rem;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.pct-unit {
+  position: absolute;
+  right: 0.32rem;
+  font-size: 0.68rem;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.yield-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.yield-suggestions:empty {
+  display: none;
+}
+
+.ys-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.22rem 0.48rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.7rem;
+  font-weight: 650;
+  line-height: 1.2;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+
+.ys-pill .ys-dim {
+  font-weight: 500;
+  font-size: 0.66rem;
+  color: var(--muted);
+}
+
+.ys-pill.ys-more {
+  border-color: color-mix(in srgb, #10b981 55%, var(--border));
+  background: color-mix(in srgb, #10b981 12%, var(--surface));
+  color: var(--text);
+}
+
+.ys-pill.ys-max {
+  border-color: color-mix(in srgb, var(--step-shape) 50%, var(--border));
+  background: color-mix(in srgb, var(--step-shape) 10%, var(--surface));
+}
+
+.ys-pill.ys-fewer {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+  background: color-mix(in srgb, var(--warn) 8%, var(--surface));
+  color: var(--muted);
+}
+
+@media (hover: hover) {
+  .ys-pill:hover {
+    filter: brightness(1.08);
+    border-color: var(--step-shape);
+  }
+}
+
+.ys-pill:focus-visible {
+  outline: 2px solid var(--step-shape);
+  outline-offset: 2px;
 }
 
 .pack-block {

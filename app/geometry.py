@@ -25,7 +25,7 @@ SplitMode = Literal["none", "manual", "box"]
 class SheetSpec:
     sheet_w: float = 13.0
     sheet_h: float = 19.0
-    top_band: float = 1.5        # Matless top roller grip zone (in)
+    top_band: float = 0.85       # Matless top roller grip zone (in)
     margin_left: float = 0.15    # Printable/safe left margin (in)
     margin_right: float = 0.15   # Printable/safe right margin (in)
     margin_bottom: float = 0.15  # Printable/safe bottom margin (in)
@@ -612,6 +612,228 @@ def compute_layout(
         usable_top=usable_top,
         split=split_res,
     )
+
+
+def compute_yield_suggestions(
+    sheet: SheetSpec,
+    label: LabelSpec,
+    split: Optional[SplitSpec] = None,
+    current_count: Optional[int] = None,
+    max_shrink_pct: float = 25.0,
+    max_grow_pct: float = 35.0,
+) -> List[Dict[str, Any]]:
+    """Compute exact proportional scale breakpoints for gaining/losing labels on the sheet.
+
+    Returns clickable suggestions:
+      - kind="shrink_more": up to 2 smallest % shrinks that increase label yield (e.g. -1.9% -> +1 label)
+      - kind="grow_max_same": largest % growth that keeps the exact same label count (if >= +0.5%)
+      - kind="grow_fewer": next bigger tier where yield drops (with drop threshold % and max size at that tier)
+    """
+    base_w = float(label.width)
+    base_h = float(label.width if label.shape == "circle" else label.height)
+    base_r = float(label.corner_radius)
+    if base_w < 0.25 or base_h < 0.25:
+        return []
+
+    def _make_label(w_in: float, h_in: float, r_in: float) -> LabelSpec:
+        cw = max(0.25, w_in)
+        ch = cw if label.shape == "circle" else max(0.25, h_in)
+        cr = min(max(0.0, r_in), min(cw, ch) / 2.0)
+        return LabelSpec(
+            shape=label.shape,
+            width=cw,
+            height=ch,
+            corner_radius=cr,
+            bleed=label.bleed,
+            gap=label.gap,
+            pack_mode=label.pack_mode,
+            custom_contours=label.custom_contours,
+            kiss_cut_card=label.kiss_cut_card,
+            cut_outer_card=label.cut_outer_card,
+            outer_card_radius=label.outer_card_radius,
+            outer_card_inset_mm=label.outer_card_inset_mm,
+            card_trim_ticks=label.card_trim_ticks,
+        )
+
+    def _count_dims(w_in: float, h_in: float, r_in: float) -> int:
+        res = compute_layout(sheet, _make_label(w_in, h_in, r_in), split=split)
+        return len(res.slots)
+
+    def _count_scale(s: float) -> int:
+        return _count_dims(base_w * s, base_h * s, base_r * s)
+
+    if current_count is None:
+        current_count = _count_dims(base_w, base_h, base_r)
+
+    def _snap_dims(s: float, want_count: int, mode: str) -> Optional[Tuple[float, float, float, int]]:
+        """Pick clean 2-decimal (or floor 3-decimal) dims verified to produce want_count."""
+        candidates_dims = [
+            (
+                round(base_w * s, 2),
+                round(base_w * s, 2) if label.shape == "circle" else round(base_h * s, 2),
+                round(base_r * s, 3),
+            ),
+            (
+                math.floor(base_w * s * 1000.0) / 1000.0,
+                (math.floor(base_w * s * 1000.0) / 1000.0)
+                if label.shape == "circle"
+                else (math.floor(base_h * s * 1000.0) / 1000.0),
+                math.floor(base_r * s * 1000.0) / 1000.0,
+            ),
+            (
+                round(base_w * s, 4),
+                round(base_w * s, 4) if label.shape == "circle" else round(base_h * s, 4),
+                round(base_r * s, 4),
+            ),
+        ]
+        for w_c, h_c, r_c in candidates_dims:
+            if w_c < 0.25 or h_c < 0.25:
+                continue
+            if mode == "shrink" and w_c >= base_w - 1e-4:
+                continue
+            if mode == "grow" and w_c <= base_w + 1e-4:
+                continue
+            c = _count_dims(w_c, h_c, r_c)
+            if (mode == "shrink" and c >= want_count) or (mode != "shrink" and c == want_count):
+                return w_c, h_c, r_c, c
+        return None
+
+    suggestions: List[Dict[str, Any]] = []
+
+    # 1. Smaller -> MORE labels (up to 2 distinct yield jumps within max_shrink_pct)
+    min_s = max(0.5, 1.0 - max_shrink_pct / 100.0)
+    probe_scales = [
+        0.995, 0.99, 0.985, 0.98, 0.975, 0.97, 0.96, 0.95, 0.94,
+        0.93, 0.92, 0.90, 0.88, 0.86, 0.84, 0.82, 0.80, 0.78, 0.75,
+    ]
+    probe_scales = [s for s in probe_scales if s >= min_s]
+    if not probe_scales or probe_scales[-1] > min_s:
+        probe_scales.append(min_s)
+
+    seen_counts = {current_count}
+    prev_s = 1.0
+    prev_c = current_count
+    found_shrinks = 0
+    for s in probe_scales:
+        c = _count_scale(s)
+        if c > prev_c and c not in seen_counts:
+            # Binary search [s, prev_s] for LARGEST scale achieving >= c
+            lo, hi = s, prev_s
+            for _ in range(10):
+                mid = (lo + hi) / 2.0
+                if _count_scale(mid) >= c:
+                    lo = mid
+                else:
+                    hi = mid
+            snapped = _snap_dims(lo, c, "shrink")
+            if snapped:
+                w_out, h_out, r_out, exact_c = snapped
+                eff_s = w_out / base_w
+                delta_pct = round((eff_s - 1.0) * 100.0, 1)
+                if delta_pct <= -0.1 and exact_c > current_count and exact_c not in seen_counts:
+                    seen_counts.add(exact_c)
+                    suggestions.append(
+                        {
+                            "kind": "shrink_more",
+                            "delta_pct": delta_pct,
+                            "scale_pct": round(eff_s * 100.0, 1),
+                            "count": exact_c,
+                            "delta_count": exact_c - current_count,
+                            "width": w_out,
+                            "height": h_out,
+                            "corner_radius": r_out,
+                        }
+                    )
+                    found_shrinks += 1
+                    if found_shrinks >= 2:
+                        break
+        prev_s = s
+        prev_c = max(prev_c, c)
+
+    # 2. Max free growth at current_count (how much bigger you can go with ZERO lost labels)
+    max_s = 1.0 + max_grow_pct / 100.0
+    max_same_s = 1.0
+    if current_count > 0:
+        # Check if even +0.5% stays at current_count
+        if _count_scale(1.005) == current_count:
+            # Expand upper bound up to max_s
+            lo, hi = 1.005, max_s
+            if _count_scale(hi) == current_count:
+                lo = hi
+            else:
+                for _ in range(11):
+                    mid = (lo + hi) / 2.0
+                    if _count_scale(mid) == current_count:
+                        lo = mid
+                    else:
+                        hi = mid
+            max_same_s = lo
+            snapped = _snap_dims(lo, current_count, "grow")
+            if snapped:
+                w_out, h_out, r_out, exact_c = snapped
+                eff_s = w_out / base_w
+                delta_pct = round((eff_s - 1.0) * 100.0, 1)
+                if delta_pct >= 0.5:
+                    suggestions.append(
+                        {
+                            "kind": "grow_max_same",
+                            "delta_pct": delta_pct,
+                            "scale_pct": round(eff_s * 100.0, 1),
+                            "count": exact_c,
+                            "delta_count": 0,
+                            "width": w_out,
+                            "height": h_out,
+                            "corner_radius": r_out,
+                        }
+                    )
+
+        # 3. Bigger -> FEWER labels (exact drop point & max size at the next-lower yield tier)
+        if current_count > 1:
+            drop_probe_start = max_same_s + 0.004
+            drop_s = None
+            lower_c = None
+            step_s = drop_probe_start
+            while step_s <= max_s + 1e-6:
+                c = _count_scale(step_s)
+                if 0 < c < current_count:
+                    drop_s = step_s
+                    lower_c = c
+                    break
+                step_s += 0.015
+            if drop_s is not None and lower_c is not None:
+                # Find the max size that still fits lower_c (so clicking gives the biggest possible sticker at that tier!)
+                lo, hi = drop_s, min(max_s, drop_s + 0.25)
+                if _count_scale(hi) == lower_c:
+                    lo = hi
+                else:
+                    for _ in range(10):
+                        mid = (lo + hi) / 2.0
+                        if _count_scale(mid) >= lower_c:
+                            lo = mid
+                        else:
+                            hi = mid
+                snapped = _snap_dims(lo, lower_c, "grow")
+                if snapped:
+                    w_out, h_out, r_out, exact_c = snapped
+                    eff_s = w_out / base_w
+                    delta_pct = round((eff_s - 1.0) * 100.0, 1)
+                    thr_pct = round(max(0.1, (drop_s - 1.0) * 100.0), 1)
+                    if delta_pct >= 0.5 and exact_c < current_count:
+                        suggestions.append(
+                            {
+                                "kind": "grow_fewer",
+                                "delta_pct": delta_pct,
+                                "threshold_pct": thr_pct,
+                                "scale_pct": round(eff_s * 100.0, 1),
+                                "count": exact_c,
+                                "delta_count": exact_c - current_count,
+                                "width": w_out,
+                                "height": h_out,
+                                "corner_radius": r_out,
+                            }
+                        )
+
+    return suggestions
 
 
 def _sample_shape_points(

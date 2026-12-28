@@ -52,7 +52,7 @@ class SheetConfig(BaseModel):
     sheet_w: float = Field(13.0, gt=2.0, le=30.0, description="Sheet width in inches (e.g. 13, 11).")
     sheet_h: float = Field(19.0, gt=2.0, le=48.0, description="Sheet height in inches (e.g. 19, 17, 8.5).")
     top_band: float = Field(
-        1.5, ge=0.0, le=8.0, description="Top non-print matless roller grip band in inches (default 1.5)."
+        0.85, ge=0.0, le=8.0, description="Top non-print matless roller grip band in inches (default 0.85)."
     )
     margin_left: float = Field(
         0.15, ge=0.0, le=3.0, description="Left printable margin in inches (keep >=0.12 for ET-8550)."
@@ -532,7 +532,7 @@ def build_mcp_server(
         shape: Optional[Literal["circle", "oval", "rect", "rounded_rect"]] = None,
         sheet_w: float = 13.0,
         sheet_h: float = 19.0,
-        top_band: float = 1.5,
+        top_band: float = 0.85,
         margin_left: float = 0.15,
         margin_right: float = 0.15,
         margin_bottom: float = 0.15,

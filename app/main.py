@@ -39,6 +39,7 @@ from app.geometry import (
     SplitSpec,
     compute_auto_size_for_artwork,
     compute_layout,
+    compute_yield_suggestions,
     generate_calibration_pair,
     generate_plt,
     generate_print_pdf,
@@ -131,7 +132,7 @@ def _load_saved_settings() -> Dict[str, object]:
         "offset_x_mm": 0.0,
         "offset_y_mm": 0.0,
         "overcut_mm": 0.5,
-        "top_band": 1.5,
+        "top_band": 0.85,
         "margin_left": 0.15,
         "margin_right": 0.15,
         "margin_bottom": 0.15,
@@ -181,7 +182,7 @@ class JobRequest(BaseModel):
     # Sheet
     sheet_w: float = Field(13.0, gt=2.0, le=30.0)
     sheet_h: float = Field(19.0, gt=2.0, le=48.0)
-    top_band: float = Field(1.5, ge=0.0, le=8.0)
+    top_band: float = Field(0.85, ge=0.0, le=8.0)
     margin_left: float = Field(0.15, ge=0.0, le=3.0)
     margin_right: float = Field(0.15, ge=0.0, le=3.0)
     margin_bottom: float = Field(0.15, ge=0.0, le=3.0)
@@ -258,7 +259,7 @@ class AutoSizeRequest(BaseModel):
     shape: Optional[str] = None
     sheet_w: float = Field(13.0, gt=2.0, le=30.0)
     sheet_h: float = Field(19.0, gt=2.0, le=48.0)
-    top_band: float = Field(1.5, ge=0.0, le=8.0)
+    top_band: float = Field(0.85, ge=0.0, le=8.0)
     margin_left: float = Field(0.15, ge=0.0, le=3.0)
     margin_right: float = Field(0.15, ge=0.0, le=3.0)
     margin_bottom: float = Field(0.15, ge=0.0, le=3.0)
@@ -688,12 +689,19 @@ def preview_layout(req: JobRequest):
     for s in layout.slots:
         if s.enabled and s.art_id:
             art_counts[s.art_id] = art_counts.get(s.art_id, 0) + 1
+    yield_suggestions = compute_yield_suggestions(
+        sheet=sheet,
+        label=label,
+        split=split,
+        current_count=len(layout.slots),
+    )
     return {
         "mode_used": layout.mode_used,
         "candidates": layout.candidates,
         "active_count": sum(1 for s in layout.slots if s.enabled),
         "total_count": len(layout.slots),
         "artwork_counts": art_counts,
+        "yield_suggestions": yield_suggestions,
         "marks": {
             "left": round(layout.mark_left, 4),
             "bottom": round(layout.mark_bottom, 4),

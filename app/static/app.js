@@ -44,6 +44,8 @@ const state = {
   canvasZoom: 1,
   canvasPanX: 0,
   canvasPanY: 0,
+  // Base finished label size for proportional % scaling & yield advisor
+  labelBaseSize: null, // { w, h, r, shape }
 };
 
 const $ = (id) => document.getElementById(id);
@@ -239,11 +241,134 @@ function updatePackPills() {
   }
 }
 
+function fmtDimIn(v) {
+  return String(Number(Math.max(0.25, Number(v) || 0.25).toFixed(3)));
+}
+
+function captureLabelBaseSize() {
+  const w = parseFloat($("labelW")?.value) || 3.1;
+  const h = state.shape === "circle" ? w : (parseFloat($("labelH")?.value) || 2.0);
+  const r = parseFloat($("cornerRadius")?.value) || 0.25;
+  state.labelBaseSize = { w, h, r, shape: state.shape };
+  syncLabelScaleReadout();
+}
+
+function syncLabelScaleReadout() {
+  if (!state.labelBaseSize || !state.labelBaseSize.w) {
+    captureLabelBaseSize();
+    return;
+  }
+  const base = state.labelBaseSize;
+  const curW = parseFloat($("labelW")?.value) || base.w;
+  const pct = Math.max(50, Math.min(200, (curW / base.w) * 100));
+  const pctRound = Math.round(pct * 10) / 10;
+  const pctInput = $("labelScalePct");
+  const rangeInput = $("labelScaleRange");
+  if (pctInput && document.activeElement !== pctInput) {
+    pctInput.value = String(pctRound);
+  }
+  if (rangeInput && document.activeElement !== rangeInput) {
+    rangeInput.value = String(Math.max(75, Math.min(125, pctRound)));
+  }
+  const baseEl = $("labelScaleBase");
+  if (baseEl) {
+    const baseTxt = state.shape === "circle"
+      ? `${Number(base.w.toFixed(2))}"`
+      : `${Number(base.w.toFixed(2))}"×${Number(base.h.toFixed(2))}"`;
+    const diff = pctRound - 100;
+    if (Math.abs(diff) < 0.05) {
+      baseEl.textContent = `Base: ${baseTxt}`;
+    } else {
+      const sign = diff > 0 ? "+" : "";
+      baseEl.textContent = `${sign}${diff.toFixed(1)}% vs ${baseTxt}`;
+    }
+  }
+}
+
+function applyLabelScalePct(pct, { syncInput = true } = {}) {
+  if (!state.labelBaseSize || !state.labelBaseSize.w) captureLabelBaseSize();
+  const base = state.labelBaseSize;
+  const clamped = Math.max(50, Math.min(200, Number(pct) || 100));
+  const factor = clamped / 100;
+  const nw = Math.max(0.25, base.w * factor);
+  const nh = state.shape === "circle" ? nw : Math.max(0.25, base.h * factor);
+  const nr = Math.min(Math.max(0, base.r * factor), Math.min(nw, nh) / 2);
+
+  $("labelW").value = fmtDimIn(nw);
+  if (state.shape !== "circle") {
+    $("labelH").value = fmtDimIn(nh);
+  }
+  if (state.shape === "rounded_rect") {
+    $("cornerRadius").value = String(Number(nr.toFixed(3)));
+  }
+
+  const pctRound = Math.round(clamped * 10) / 10;
+  if (syncInput && $("labelScalePct")) $("labelScalePct").value = String(pctRound);
+  if ($("labelScaleRange")) $("labelScaleRange").value = String(Math.max(75, Math.min(125, pctRound)));
+  syncLabelScaleReadout();
+  scheduleLayout(true);
+}
+
+function applyYieldSuggestion(s) {
+  if (!s) return;
+  if (!state.labelBaseSize || !state.labelBaseSize.w) captureLabelBaseSize();
+  $("labelW").value = fmtDimIn(s.width);
+  if (state.shape !== "circle") {
+    $("labelH").value = fmtDimIn(s.height);
+  }
+  if (state.shape === "rounded_rect" && typeof s.corner_radius === "number") {
+    $("cornerRadius").value = String(Number(s.corner_radius.toFixed(3)));
+  }
+  syncLabelScaleReadout();
+  scheduleLayout(true);
+  const dimTxt = state.shape === "circle"
+    ? `${s.width}"`
+    : `${s.width}" × ${s.height}"`;
+  const sign = s.delta_pct > 0 ? "+" : "";
+  showToast(`Adjusted to ${dimTxt} (${sign}${s.delta_pct}%) → ${s.count} label${s.count === 1 ? "" : "s"}`, 3600);
+}
+
+function renderYieldSuggestions() {
+  const wrap = $("yieldSuggestions");
+  if (!wrap || !state.layout) return;
+  const items = state.layout.yield_suggestions || [];
+  wrap.innerHTML = "";
+  if (!items.length) return;
+
+  const isCircle = state.shape === "circle";
+  for (const s of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const dimTxt = isCircle
+      ? `${Number(s.width.toFixed(2))}"`
+      : `${Number(s.width.toFixed(2))}×${Number(s.height.toFixed(2))}"`;
+
+    if (s.kind === "shrink_more") {
+      btn.className = "ys-pill ys-more";
+      btn.innerHTML = `<span>&#9660; ${s.delta_pct.toFixed(1)}% &rarr; <strong>${s.count}</strong> (+${s.delta_count})</span><span class="ys-dim">${dimTxt}</span>`;
+      btn.title = `Shrink ${Math.abs(s.delta_pct).toFixed(1)}% to ${dimTxt} to fit ${s.count} labels (+${s.delta_count} more per sheet)`;
+    } else if (s.kind === "grow_max_same") {
+      btn.className = "ys-pill ys-max";
+      btn.innerHTML = `<span>&#9650; +${s.delta_pct.toFixed(1)}% &rarr; max <strong>${s.count}</strong></span><span class="ys-dim">${dimTxt}</span>`;
+      btn.title = `Grow up to +${s.delta_pct.toFixed(1)}% bigger (${dimTxt}) and still keep all ${s.count} labels!`;
+    } else {
+      btn.className = "ys-pill ys-fewer";
+      const thrNote = s.threshold_pct ? `Past +${s.threshold_pct.toFixed(1)}% drops to ${s.count} (${s.delta_count}). ` : "";
+      btn.innerHTML = `<span>&#9650; +${s.delta_pct.toFixed(1)}% &rarr; ${s.count} (${s.delta_count})</span><span class="ys-dim">${dimTxt}</span>`;
+      btn.title = `${thrNote}Click for max size (${dimTxt}) at ${s.count} labels`;
+    }
+
+    btn.addEventListener("click", () => applyYieldSuggestion(s));
+    wrap.appendChild(btn);
+  }
+}
+
 function updateMeta() {
   if (!state.layout) return;
   const { active_count, total_count, marks, mode_used, split } = state.layout;
   const payload = getPayload();
   $("yieldBadge").textContent = `${active_count} label${active_count === 1 ? "" : "s"}`;
+  renderYieldSuggestions();
   const skipped = total_count - active_count;
   const skipNote = skipped > 0 ? ` (${skipped} skipped)` : "";
   const splitStr =
@@ -1291,6 +1416,7 @@ function applyArtworkDpiSize(art, { notify = true, resetSlots = false } = {}) {
     $("labelW").value = fmtIn(targetW);
     $("labelH").value = fmtIn(targetH);
   }
+  captureLabelBaseSize();
 
   state.packMode = "auto";
   state.disabledIndices.clear();
@@ -2072,7 +2198,7 @@ async function applyProjectToEditor(proj) {
     b.classList.toggle("active", match);
   });
 
-  const tb = c.top_band ?? 1.5;
+  const tb = c.top_band ?? 0.85;
   $("topBand").value = tb;
   $("topBandRange").value = Math.min(4, tb);
   $("topBandVal").textContent = `${Number(tb).toFixed(2)}"`;
@@ -2109,6 +2235,7 @@ async function applyProjectToEditor(proj) {
   $("labelW").value = c.width ?? 3.1;
   $("labelH").value = c.height ?? 3.1;
   $("cornerRadius").value = c.corner_radius ?? 0.25;
+  captureLabelBaseSize();
   $("bleed").value = c.bleed ?? 0;
   $("gap").value = c.gap ?? 0.06;
   state.packMode = c.pack_mode || "auto";
@@ -2322,9 +2449,9 @@ async function loadInitialState() {
       $("printQuality").value = String(s.printer_quality ?? 4);
       setArtworkDpiUI(s.artwork_dpi ?? 300);
       $("autoSizeDpi").checked = s.auto_size_dpi !== false;
-      $("topBand").value = s.top_band ?? 1.5;
-      $("topBandRange").value = s.top_band ?? 1.5;
-      $("topBandVal").textContent = `${Number(s.top_band ?? 1.5).toFixed(2)}"`;
+      $("topBand").value = s.top_band ?? 0.85;
+      $("topBandRange").value = s.top_band ?? 0.85;
+      $("topBandVal").textContent = `${Number(s.top_band ?? 0.85).toFixed(2)}"`;
       $("marginLeft").value = s.margin_left ?? 0.15;
       $("marginRight").value = s.margin_right ?? 0.15;
       $("marginBottom").value = s.margin_bottom ?? 0.15;
@@ -2354,6 +2481,7 @@ async function loadInitialState() {
     console.error("Init error:", err);
   }
   syncSplitUI();
+  captureLabelBaseSize();
   await Promise.all([fetchLayout(), refreshLibraryData()]);
   checkPrinterStatus();
   checkRomeoStatus();
@@ -2696,24 +2824,63 @@ function bindEvents() {
     scheduleLayout(true);
   });
 
-  // Top band sync
+  // Top band sync (allow free typing of decimals like .85 without fighting cursor)
   $("topBandRange").addEventListener("input", () => {
     const v = parseFloat($("topBandRange").value);
-    $("topBand").value = v;
+    if (!Number.isFinite(v)) return;
+    $("topBand").value = String(Number(v.toFixed(2)));
     $("topBandVal").textContent = `${v.toFixed(2)}"`;
     scheduleLayout(true);
   });
   $("topBand").addEventListener("input", () => {
-    const v = Math.max(0, parseFloat($("topBand").value) || 0);
-    $("topBandRange").value = Math.min(4, v);
+    const raw = $("topBand").value.trim();
+    if (raw === "" || raw === "." || raw === "0.") return;
+    const v = parseFloat(raw);
+    if (!Number.isFinite(v) || v < 0) return;
+    $("topBandRange").value = String(Math.min(4, v));
     $("topBandVal").textContent = `${v.toFixed(2)}"`;
     scheduleLayout(true);
+  });
+  $("topBand").addEventListener("change", () => {
+    const v = Math.max(0, Math.min(6, parseFloat($("topBand").value) || 0));
+    $("topBand").value = String(Number(v.toFixed(2)));
+    $("topBandRange").value = String(Math.min(4, v));
+    $("topBandVal").textContent = `${v.toFixed(2)}"`;
+    scheduleLayout(true);
+  });
+
+  // Finish Size Scale (%) controls
+  $("labelScaleRange")?.addEventListener("input", () => {
+    applyLabelScalePct(parseFloat($("labelScaleRange").value), { syncInput: true });
+  });
+  $("labelScalePct")?.addEventListener("input", () => {
+    const raw = $("labelScalePct").value.trim();
+    if (raw === "" || raw === "." || raw.endsWith(".")) return;
+    const v = parseFloat(raw);
+    if (!Number.isFinite(v) || v < 50 || v > 200) return;
+    applyLabelScalePct(v, { syncInput: false });
+  });
+  $("labelScalePct")?.addEventListener("change", () => {
+    const v = Math.max(50, Math.min(200, parseFloat($("labelScalePct").value) || 100));
+    applyLabelScalePct(v, { syncInput: true });
+  });
+  $("btnScaleDown")?.addEventListener("click", () => {
+    const cur = parseFloat($("labelScalePct")?.value) || 100;
+    applyLabelScalePct(Math.round((cur - 1) * 10) / 10, { syncInput: true });
+  });
+  $("btnScaleUp")?.addEventListener("click", () => {
+    const cur = parseFloat($("labelScalePct")?.value) || 100;
+    applyLabelScalePct(Math.round((cur + 1) * 10) / 10, { syncInput: true });
+  });
+  $("btnScaleReset")?.addEventListener("click", () => {
+    applyLabelScalePct(100, { syncInput: true });
   });
 
   // Shape presets
   document.querySelectorAll("#shapePresets .pill").forEach((btn) => {
     btn.addEventListener("click", async () => {
       setShapeUI(btn.dataset.shape);
+      captureLabelBaseSize();
       scheduleLayout(true);
       if (btn.dataset.shape === "custom" && state.activeArtId && !getContoursForArt(state.activeArtId).length) {
         await traceContourForArtwork(state.activeArtId, { silent: false });
@@ -2834,6 +3001,9 @@ function bindEvents() {
       }
       if (id === "splitRows" || id === "splitCols") {
         document.querySelectorAll("#splitQuickPresets .pill").forEach((b) => b.classList.remove("active"));
+      }
+      if (id === "labelW" || id === "labelH" || id === "cornerRadius") {
+        captureLabelBaseSize();
       }
       const resetsSlots = [
         "sheetW", "sheetH", "labelW", "labelH", "gap", "bleed",
