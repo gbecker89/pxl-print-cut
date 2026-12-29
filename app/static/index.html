@@ -15,7 +15,7 @@
     } catch {}
   </script>
   <title>PXL Print &amp; Cut</title>
-  <link rel="stylesheet" href="/static/styles.css?v=13">
+  <link rel="stylesheet" href="/static/styles.css?v=14">
 </head>
 <body>
   <header class="topbar">
@@ -45,6 +45,11 @@
     <div class="topbar-actions">
       <button type="button" id="btnUpdatePill" class="btn btn-update btn-sm hidden" title="A newer version of PXL Print &amp; Cut is available">Update Available</button>
       <button type="button" id="btnTheme" class="btn btn-ghost btn-sm" title="Switch Light/Dark mode, color theme, and check for updates">Theme</button>
+      <form id="recallForm" class="recall-box" title="Type the 6-char CUT code printed on a sheet (or 3+ char prefix) and press Enter to reload its exact cut setup">
+        <input type="text" id="recallCodeInput" class="recall-input" maxlength="12" placeholder="Cut code…" aria-label="Recall printed cut code (e.g. K7M-4Q2)" autocomplete="off" spellcheck="false">
+        <button type="submit" id="btnRecallCode" class="btn btn-ghost btn-xs">Load</button>
+        <button type="button" id="btnOpenHistory" class="btn btn-ghost btn-xs" title="Browse recent printed sheets &amp; recall codes">History</button>
+      </form>
       <button type="button" id="btnOpenLibrary" class="btn btn-secondary btn-sm">Library (<span id="libCount">0</span>)</button>
       <button type="button" id="btnSaveProject" class="btn btn-secondary btn-sm">Save</button>
       <span class="divider" aria-hidden="true"></span>
@@ -332,6 +337,11 @@
             <button type="button" class="pill active" data-mode="auto">Auto (Max)</button>
           </div>
         </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="printRecallCode" checked>
+          <span>Print tiny cut recall code in top strip (reload exact setup to cut later)</span>
+        </label>
 
         <label class="checkbox-row">
           <input type="checkbox" id="showCutLinesPdf">
@@ -801,9 +811,26 @@
     <div id="libList" class="lib-list"></div>
   </dialog>
 
+  <!-- Print History / Cut Recall Dialog -->
+  <dialog id="historyDialog" class="modal modal-wide">
+    <div class="modal-header">
+      <div>
+        <h3>Printed Sheets &amp; Cut Recall Codes</h3>
+        <p class="subtitle">Every printed sheet gets a 6-char code &mdash; reload the exact printed geometry anytime and click Cut</p>
+      </div>
+      <button type="button" id="btnCloseHistory" class="btn btn-ghost btn-sm">Close</button>
+    </div>
+
+    <div class="lib-filters">
+      <input type="text" id="historySearch" placeholder="Filter by 6-char code (e.g. K7M-4Q2) or job name…">
+    </div>
+
+    <div id="historyList" class="lib-list"></div>
+  </dialog>
+
   <iframe id="browserPrintFrame" class="hidden" title="Browser Print Frame"></iframe>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=17"></script>
+  <script src="/static/app.js?v=18"></script>
 </body>
 </html>

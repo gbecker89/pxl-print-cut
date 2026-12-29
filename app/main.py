@@ -222,6 +222,7 @@ class JobRequest(BaseModel):
     distribute_style: str = "grouped"  # "grouped" | "alternating"
     art_transforms: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     show_cut_lines: bool = False
+    print_recall_code: bool = True
     # Calibration
     scale_x: float = Field(1.0, gt=0.8, lt=1.2)
     scale_y: float = Field(1.0, gt=0.8, lt=1.2)
@@ -840,9 +841,41 @@ def export_preview_png(req: PreviewRequest):
     )
 
 
+def _record_and_format_recall(
+    req: JobRequest,
+    sheet: SheetSpec,
+    label: LabelSpec,
+    layout: Any,
+    *,
+    action: str = "print",
+) -> Tuple[Dict[str, Any], str]:
+    """Persist an exact printed sheet snapshot and return (record_dict, stamp_meta_text)."""
+    active = sum(1 for s in layout.slots if s.enabled)
+    thumb_id = next((s.art_id for s in layout.slots if s.enabled and s.art_id), req.default_art_id)
+    dim_txt = (
+        f'{label.width:g}"'
+        if label.shape == "circle"
+        else f'{label.width:g}×{label.height:g}"'
+    )
+    summary = f'{active} label{"s" if active != 1 else ""} · {sheet.sheet_w:g}"×{sheet.sheet_h:g}" · {dim_txt}'
+    rec = LIBRARY.record_print_snapshot(
+        job_name=req.job_name or "labels",
+        summary=summary,
+        label_count=active,
+        thumb_art_id=thumb_id,
+        config=req.model_dump(),
+        action=action,
+    )
+    date_tag = time.strftime("%m/%d")
+    jname = (req.job_name or "labels").strip()[:36]
+    recall_meta = f"{jname} ({active}× {dim_txt}) · {date_tag}"
+    return rec, recall_meta
+
+
 @app.post("/api/export/pdf")
 def export_pdf(req: JobRequest):
     sheet, split, label, cal, layout = _specs_from_req(req)
+    rec, recall_meta = _record_and_format_recall(req, sheet, label, layout, action="pdf")
     pdf_bytes = generate_print_pdf(
         sheet=sheet,
         label=label,
@@ -850,12 +883,18 @@ def export_pdf(req: JobRequest):
         artworks=_merged_artworks(req),
         show_cut_lines=req.show_cut_lines,
         draw_trim_ticks=split.trim_ticks,
+        recall_code=rec["display_code"] if req.print_recall_code else None,
+        recall_meta=recall_meta,
     )
     fname = _safe_filename(f"{req.job_name}_PRINT", "pdf")
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{fname}"',
+            "X-PXL-Recall-Code": rec["display_code"],
+            "Access-Control-Expose-Headers": "Content-Disposition, X-PXL-Recall-Code",
+        },
     )
 
 
@@ -1176,6 +1215,8 @@ def _start_background_print(
     print_quality: int,
     copies: int,
     summary: str = "",
+    recall_code: Optional[str] = None,
+    recall_display_code: Optional[str] = None,
 ) -> Dict[str, Any]:
     token = uuid.uuid4().hex[:12]
     now = time.monotonic()
@@ -1193,6 +1234,8 @@ def _start_background_print(
         "copies": copies,
         "print_quality": print_quality,
         "media_type": media_type,
+        "recall_code": recall_code,
+        "recall_display_code": recall_display_code,
         "status": "queued",
         "stage": "queued",
         "progress": 0,
@@ -1254,6 +1297,8 @@ def _start_background_print(
         "job_token": token,
         "host": ip,
         "port": port,
+        "recall_code": recall_code,
+        "recall_display_code": recall_display_code,
     }
 
 
@@ -1356,6 +1401,7 @@ def print_on_lan_printer(req: JobRequest):
         raise HTTPException(status_code=400, detail="No printer IP configured. Open Step 5 and click Scan LAN or enter your printer IP.")
     port = req.printer_port or int(settings["printer_port"])
     sheet, split, label, cal, layout = _specs_from_req(req)
+    rec, recall_meta = _record_and_format_recall(req, sheet, label, layout, action="print")
     pdf_bytes = generate_print_pdf(
         sheet=sheet,
         label=label,
@@ -1363,11 +1409,13 @@ def print_on_lan_printer(req: JobRequest):
         artworks=_merged_artworks(req),
         show_cut_lines=req.show_cut_lines,
         draw_trim_ticks=split.trim_ticks,
+        recall_code=rec["display_code"] if req.print_recall_code else None,
+        recall_meta=recall_meta,
     )
     active = sum(1 for s in layout.slots if s.enabled)
     qual_lbl = "High" if int(req.printer_quality) >= 5 else "Normal"
     copies_lbl = f" ×{req.printer_copies}" if int(req.printer_copies) > 1 else ""
-    summary = f'{active} labels · {sheet.sheet_w:g}"×{sheet.sheet_h:g}" · {qual_lbl}{copies_lbl}'
+    summary = f'{active} labels · {sheet.sheet_w:g}"×{sheet.sheet_h:g}" · {qual_lbl}{copies_lbl} · CUT: {rec["display_code"]}'
     return _start_background_print(
         ip=ip,
         port=port,
@@ -1380,7 +1428,73 @@ def print_on_lan_printer(req: JobRequest):
         print_quality=req.printer_quality,
         copies=req.printer_copies,
         summary=summary,
+        recall_code=rec["code"],
+        recall_display_code=rec["display_code"],
     )
+
+
+# --- Printed Sheet Recall Records (type printed code -> exact cut setup) ---
+
+
+def _artworks_for_config(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    ids: List[str] = []
+    def _add(aid: Any) -> None:
+        if isinstance(aid, str) and aid and aid not in ids:
+            ids.append(aid)
+    _add(cfg.get("default_art_id"))
+    for v in (cfg.get("slot_art_map") or {}).values():
+        _add(v)
+    for v in (cfg.get("distribute_art_ids") or []):
+        _add(v)
+    out: List[Dict[str, Any]] = []
+    for aid in ids:
+        art = ARTWORKS.get(aid)
+        if art is not None:
+            out.append(_artwork_public(art))
+    return out
+
+
+@app.get("/api/print-records")
+def list_print_records(q: Optional[str] = None, limit: int = 60):
+    items = LIBRARY.list_print_records(q=q, limit=limit)
+    return {"records": items, "count": len(items)}
+
+
+@app.get("/api/print-records/{code}")
+def get_print_record(code: str):
+    try:
+        rec = LIBRARY.get_print_record(code)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"No printed setup found for code '{code}'.")
+    rec["artworks"] = _artworks_for_config(rec.get("config") or {})
+    return rec
+
+
+@app.post("/api/print-records/{code}/cut")
+def cut_print_record(code: str, ip: Optional[str] = None, port: Optional[int] = None):
+    try:
+        rec = LIBRARY.get_print_record(code)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"No printed setup found for code '{code}'.")
+    settings = _load_saved_settings()
+    req = JobRequest(**rec["config"])
+    req.romeo_ip = ip or str(settings["romeo_ip"])
+    req.romeo_port = port or int(settings["romeo_port"])
+    res = cut_on_romeo(req)
+    res["recall_code"] = rec["code"]
+    res["recall_display_code"] = rec["display_code"]
+    return res
+
+
+@app.delete("/api/print-records/{code}")
+def delete_print_record(code: str):
+    if not LIBRARY.delete_print_record(code):
+        raise HTTPException(status_code=404, detail="Print record not found.")
+    return {"ok": True}
 
 
 # --- Calibration & Romeo Direct Wi-Fi ---

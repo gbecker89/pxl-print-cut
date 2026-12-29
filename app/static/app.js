@@ -46,6 +46,8 @@ const state = {
   canvasPanY: 0,
   // Base finished label size for proportional % scaling & yield advisor
   labelBaseSize: null, // { w, h, r, shape }
+  // Active recalled/printed cut code (e.g. "K7M-4Q2")
+  activeRecallCode: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -171,6 +173,7 @@ function getPayload() {
     distribute_style: state.distributeStyle,
     art_transforms: state.artTransforms,
     show_cut_lines: $("showCutLinesPdf").checked,
+    print_recall_code: $("printRecallCode")?.checked !== false,
     scale_x: (parseFloat($("scaleX").value) || 100) / 100.0,
     scale_y: (parseFloat($("scaleY").value) || 100) / 100.0,
     offset_x_mm: parseFloat($("offsetXMm").value) || 0,
@@ -192,6 +195,7 @@ function scheduleLayout(resetOverrides = false) {
   if (resetOverrides) {
     state.disabledIndices.clear();
     state.slotArtMap = {};
+    state.activeRecallCode = null;
   }
   clearTimeout(layoutDebounce);
   layoutDebounce = setTimeout(fetchLayout, 60);
@@ -375,7 +379,9 @@ function updateMeta() {
     split && (split.rows > 1 || split.cols > 1 || split.horiz_cuts.length || split.vert_cuts.length)
       ? ` · ${split.summary}`
       : "";
-  const projPrefix = state.currentProject ? `[${state.currentProject.name}] ` : "";
+  const projPrefix = state.activeRecallCode
+    ? `[CUT: ${state.activeRecallCode}] `
+    : (state.currentProject ? `[${state.currentProject.name}] ` : "");
 
   $("canvasMeta").textContent =
     `${projPrefix}${payload.sheet_w}"×${payload.sheet_h}" · ${active_count} active${skipNote} · ` +
@@ -963,6 +969,26 @@ function drawSheet() {
     ctx.setLineDash([4, 4]);
     ctx.strokeRect(mx0, my1, mx1 - mx0, my0 - my1);
     ctx.setLineDash([]);
+
+    // Preview tiny camera-safe cut recall stamp centered in the top strip
+    if (payload.print_recall_code && pxPerIn >= 18) {
+      const stampYIn =
+        payload.top_band >= 0.38
+          ? Math.min(payload.sheet_h - 0.24, Math.max(m.top + 0.16, payload.sheet_h - payload.top_band + 0.18))
+          : m.bottom >= 0.30
+            ? Math.max(0.18, m.bottom - 0.14)
+            : payload.sheet_h - 0.20;
+      const stampY = toY(stampYIn);
+      const codeLabel = state.activeRecallCode ? `CUT: ${state.activeRecallCode}` : "CUT: AUTO-6CHAR";
+      const fs = Math.max(8, Math.min(12, Math.round(pxPerIn * 0.12)));
+      ctx.save();
+      ctx.fillStyle = state.activeRecallCode ? "rgba(15, 23, 42, 0.82)" : "rgba(71, 85, 105, 0.58)";
+      ctx.font = `700 ${fs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(codeLabel, ox + sheetPxW / 2, stampY);
+      ctx.restore();
+    }
   }
 
   drawCropPreview();
@@ -1953,10 +1979,17 @@ async function executeDirectPrint() {
     if (data.job_token) {
       state.seenJobStatus[data.job_token] = data.queued ? "queued" : "running";
       const label = state.pendingPrintProject ? state.pendingPrintProject.name : p.job_name;
+      if (data.recall_display_code) {
+        state.activeRecallCode = data.recall_display_code;
+        if ($("recallCodeInput")) $("recallCodeInput").value = data.recall_display_code;
+        updateMeta();
+        drawSheet();
+      }
+      const codeTag = data.recall_display_code ? ` · CUT: ${data.recall_display_code}` : "";
       if (data.queued) {
-        showToast(`Added "${label}" to Print Queue (#${data.queue_position})`, 4000);
+        showToast(`Added "${label}" to Print Queue (#${data.queue_position})${codeTag}`, 5000);
       } else {
-        showToast(`Started printing "${label}" to ET-8550`, 3500);
+        showToast(`Started printing "${label}" to ET-8550${codeTag}`, 5000);
       }
       await refreshPrintQueue();
       return;
@@ -2240,6 +2273,7 @@ async function applyProjectToEditor(proj) {
   $("gap").value = c.gap ?? 0.06;
   state.packMode = c.pack_mode || "auto";
   $("showCutLinesPdf").checked = Boolean(c.show_cut_lines);
+  if ($("printRecallCode")) $("printRecallCode").checked = c.print_recall_code !== false;
 
   $("scaleX").value = ((c.scale_x ?? 1.0) * 100).toFixed(1);
   $("scaleY").value = ((c.scale_y ?? 1.0) * 100).toFixed(1);
@@ -2505,7 +2539,184 @@ async function downloadFromEndpoint(url, payload, fallbackFilename) {
   const cd = res.headers.get("Content-Disposition") || "";
   const match = cd.match(/filename="([^"]+)"/);
   const filename = match ? match[1] : fallbackFilename;
+  const recallCode = res.headers.get("X-PXL-Recall-Code");
+  if (recallCode) {
+    state.activeRecallCode = recallCode;
+    if ($("recallCodeInput")) $("recallCodeInput").value = recallCode;
+    updateMeta();
+    drawSheet();
+    showToast(`Exported ${filename} · CUT Recall Code: ${recallCode}`, 5500);
+  }
   await saveBlobFile(blob, filename);
+}
+
+// --- Printed Sheet Recall Codes & History ---
+
+async function recallPrintCode(rawCode) {
+  const cleaned = String(rawCode || "").trim();
+  if (!cleaned) {
+    showToast("Enter the 6-char CUT code printed on your sheet (e.g. K7M-4Q2).", 4000);
+    return false;
+  }
+  try {
+    const res = await fetch(`/api/print-records/${encodeURIComponent(cleaned)}`);
+    const rec = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(rec.detail || `No printed setup found for "${cleaned}".`, 5500);
+      return false;
+    }
+
+    // Load any artworks referenced by this printed setup into memory so canvas preview matches the paper
+    for (const a of (rec.artworks || [])) {
+      if (!state.artworks.some((x) => x.id === a.id)) {
+        const img = new Image();
+        img.onload = () => drawSheet();
+        img.src = a.url;
+        state.artworks.push({ ...a, img });
+      }
+    }
+
+    // Reuse applyProjectToEditor's exact config restoration pipeline
+    await applyProjectToEditor({
+      id: null,
+      name: rec.job_name,
+      config: rec.config,
+    });
+    state.currentProject = null;
+    state.activeRecallCode = rec.display_code;
+    if ($("recallCodeInput")) $("recallCodeInput").value = rec.display_code;
+    updateMeta();
+    drawSheet();
+    showToast(
+      `Recalled ${rec.display_code} ("${rec.job_name}" · ${rec.summary}) — ready to Cut on Romeo!`,
+      5500
+    );
+    return true;
+  } catch (err) {
+    showToast(`Recall failed: ${err?.message || err}`, 5000);
+    return false;
+  }
+}
+
+async function refreshPrintHistory() {
+  const list = $("historyList");
+  if (!list) return;
+  const q = ($("historySearch")?.value || "").trim();
+  const qs = q ? `?q=${encodeURIComponent(q)}` : "";
+  try {
+    const res = await fetch(`/api/print-records${qs}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const records = data.records || [];
+    list.innerHTML = "";
+
+    if (!records.length) {
+      const empty = document.createElement("div");
+      empty.className = "lib-empty";
+      empty.textContent = q
+        ? `No printed sheets matching "${q}".`
+        : "No printed sheets recorded yet — every sheet you Print or Export to PDF automatically gets a 6-char recall code.";
+      list.appendChild(empty);
+      return;
+    }
+
+    for (const rec of records) {
+      const card = document.createElement("div");
+      card.className = "lib-card";
+
+      const left = document.createElement("div");
+      left.className = "lib-card-main";
+
+      if (rec.thumb_url) {
+        const img = document.createElement("img");
+        img.className = "lib-thumb";
+        img.src = rec.thumb_url;
+        img.alt = rec.job_name;
+        left.appendChild(img);
+      } else {
+        const ph = document.createElement("div");
+        ph.className = "lib-thumb placeholder";
+        ph.textContent = rec.display_code;
+        left.appendChild(ph);
+      }
+
+      const info = document.createElement("div");
+      info.className = "lib-info";
+
+      const head = document.createElement("div");
+      head.className = "lib-card-head";
+      const codePill = document.createElement("span");
+      codePill.className = "recall-code-pill";
+      codePill.textContent = rec.display_code;
+      const nameEl = document.createElement("strong");
+      nameEl.textContent = rec.job_name;
+      head.append(codePill, nameEl);
+      info.appendChild(head);
+
+      const when = rec.last_printed_at
+        ? new Date(rec.last_printed_at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+        : "";
+      const times = rec.print_count > 1 ? ` · printed ${rec.print_count}×` : "";
+      const metaEl = document.createElement("div");
+      metaEl.className = "lib-summary";
+      metaEl.textContent = `${rec.summary}${when ? ` · ${when}` : ""}${times}`;
+      info.appendChild(metaEl);
+
+      left.appendChild(info);
+      card.appendChild(left);
+
+      const actions = document.createElement("div");
+      actions.className = "lib-card-actions";
+
+      const btnLoad = document.createElement("button");
+      btnLoad.type = "button";
+      btnLoad.className = "btn btn-secondary btn-xs";
+      btnLoad.textContent = "Load";
+      btnLoad.addEventListener("click", async () => {
+        const ok = await recallPrintCode(rec.code);
+        if (ok) $("historyDialog").close();
+      });
+
+      const btnCut = document.createElement("button");
+      btnCut.type = "button";
+      btnCut.className = "btn btn-primary btn-xs";
+      btnCut.textContent = "Cut Now";
+      btnCut.addEventListener("click", () => {
+        const ip = $("romeoIp").value.trim();
+        const port = $("romeoPort").value.trim() || "8080";
+        openCutConfirm(
+          `Cut Recalled Sheet ${rec.display_code}?`,
+          `Code: ${rec.display_code} · "${rec.job_name}" (${rec.summary}) · Target: ${ip}:${port}`,
+          async () => {
+            showToast(`Sending ${rec.display_code} cut job to Romeo…`);
+            const qsCut = new URLSearchParams({ ip, port });
+            const r = await fetch(`/api/print-records/${encodeURIComponent(rec.code)}/cut?${qsCut.toString()}`, {
+              method: "POST",
+            });
+            const d = await r.json().catch(() => ({}));
+            if (!r.ok) showToast(`Cut failed: ${d.detail || "Error"}`, 6000);
+            else showToast(`Sent ${rec.display_code} to Romeo (${d.bytes_sent} bytes) — scanning marks!`, 5500);
+          }
+        );
+      });
+
+      const btnDel = document.createElement("button");
+      btnDel.type = "button";
+      btnDel.className = "btn btn-ghost btn-xs";
+      btnDel.textContent = "×";
+      btnDel.title = "Remove print record from history";
+      btnDel.addEventListener("click", async () => {
+        await fetch(`/api/print-records/${encodeURIComponent(rec.code)}`, { method: "DELETE" });
+        refreshPrintHistory();
+      });
+
+      actions.append(btnLoad, btnCut, btnDel);
+      card.appendChild(actions);
+      list.appendChild(card);
+    }
+  } catch (err) {
+    console.error("Print history error:", err);
+  }
 }
 
 function openCutConfirm(title, details, onConfirm) {
@@ -2522,6 +2733,20 @@ function bindEvents() {
     $("themeDialog").showModal();
   });
   $("btnCloseTheme").addEventListener("click", () => $("themeDialog").close());
+
+  // Printed Sheet Recall Code form & History modal
+  $("recallForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const val = $("recallCodeInput")?.value || "";
+    await recallPrintCode(val);
+  });
+  $("btnOpenHistory")?.addEventListener("click", () => {
+    $("historyDialog").showModal();
+    refreshPrintHistory();
+  });
+  $("btnCloseHistory")?.addEventListener("click", () => $("historyDialog").close());
+  $("historySearch")?.addEventListener("input", () => refreshPrintHistory());
+  $("printRecallCode")?.addEventListener("change", () => drawSheet());
   $("btnCheckUpdateManual").addEventListener("click", async () => {
     const btn = $("btnCheckUpdateManual");
     btn.disabled = true;

@@ -138,6 +138,9 @@ class SheetConfig(BaseModel):
         default_factory=dict, description="Per-artwork framing/crop settings keyed by artwork ID."
     )
     show_cut_lines: bool = Field(False, description="Draw cyan proofing cut lines on printed PDF.")
+    print_recall_code: bool = Field(
+        True, description="Print tiny 6-char cut recall code (e.g. CUT: K7M-4Q2) centered in the top strip."
+    )
     # Cutter calibration
     scale_x: float = Field(1.0, gt=0.8, lt=1.2, description="Cutter X calibration scale factor.")
     scale_y: float = Field(1.0, gt=0.8, lt=1.2, description="Cutter Y calibration scale factor.")
@@ -392,6 +395,26 @@ class _StudioBackend:
         if self.remote:
             return self.remote.json_req("DELETE", f"/api/projects/{urllib.parse.quote(project_id)}")
         return self._direct().delete_project(project_id)
+
+    def list_print_records(self, q: Optional[str] = None, limit: int = 40) -> Dict[str, Any]:
+        if self.remote:
+            params: Dict[str, Any] = {"limit": limit}
+            if q:
+                params["q"] = q
+            return self.remote.json_req("GET", f"/api/print-records?{urllib.parse.urlencode(params)}")
+        return self._direct().list_print_records(q=q, limit=limit)
+
+    def get_print_record(self, code: str) -> Dict[str, Any]:
+        if self.remote:
+            return self.remote.json_req("GET", f"/api/print-records/{urllib.parse.quote(code)}")
+        return self._direct().get_print_record(code)
+
+    def cut_print_record(self, code: str, ip: Optional[str] = None, port: Optional[int] = None) -> Dict[str, Any]:
+        if self.remote:
+            qs = {k: str(v) for k, v in (("ip", ip), ("port", port)) if v is not None}
+            qstr = ("?" + urllib.parse.urlencode(qs)) if qs else ""
+            return self.remote.json_req("POST", f"/api/print-records/{urllib.parse.quote(code)}/cut{qstr}")
+        return self._direct().cut_print_record(code, ip=ip, port=port)
 
     def studio_status(self) -> Dict[str, Any]:
         return {
@@ -794,6 +817,30 @@ def build_mcp_server(
     async def delete_project(project_id: str) -> Dict[str, Any]:
         """Permanently delete a saved project from the Library by `project_id`."""
         return await anyio.to_thread.run_sync(backend.delete_project, project_id)
+
+    # --- 7. Printed Sheet Recall Records ---
+
+    @mcp.tool(title="List Printed Sheet Recall Records", annotations=_ANN_READ_LOCAL)
+    async def list_print_records(
+        q: Optional[str] = None,
+        limit: int = 40,
+    ) -> Dict[str, Any]:
+        """List recent printed sheets and their 6-character CUT recall codes (e.g. K7M-4Q2)."""
+        return await anyio.to_thread.run_sync(backend.list_print_records, q, limit)
+
+    @mcp.tool(title="Recall Printed Sheet Setup by Code", annotations=_ANN_READ_LOCAL)
+    async def recall_print_record(code: str) -> Dict[str, Any]:
+        """Fetch the exact printed configuration & cut contours recorded under a 6-char recall code (or unique >=3-char prefix)."""
+        return await anyio.to_thread.run_sync(backend.get_print_record, code)
+
+    @mcp.tool(title="Cut Recalled Sheet on Siser Romeo/Juliet", annotations=_ANN_HARDWARE)
+    async def cut_print_record(
+        code: str,
+        romeo_ip: Optional[str] = None,
+        romeo_port: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """PHYSICAL HARDWARE ACTION (moves blade & cuts media): Send the exact HPGL cut job for a previously printed sheet identified by its printed CUT recall code (e.g. K7M-4Q2)."""
+        return await anyio.to_thread.run_sync(backend.cut_print_record, code, romeo_ip, romeo_port)
 
     # --- MCP Resources ---
 

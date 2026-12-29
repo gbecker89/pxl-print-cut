@@ -1183,6 +1183,65 @@ def _clip_shape_path(
     return p
 
 
+def _draw_recall_stamp(
+    c: pdf_canvas.Canvas,
+    sheet: SheetSpec,
+    layout: LayoutResult,
+    recall_code: str,
+    recall_meta: str = "",
+) -> None:
+    """Draw a tiny, camera-safe cut recall code centered in the top matless strip (or safe edge).
+
+    Always horizontally centered far away from all four 7mm L-marks so Siser Romeo's optical
+    sensor never mistakes the text for a registration mark.
+    """
+    code_txt = f"CUT: {recall_code}"
+    meta_txt = f"  ·  {recall_meta}" if recall_meta else ""
+    page_w = sheet.sheet_w * PT_PER_IN
+    cx = page_w / 2.0
+
+    # Keep at least 1.15" away from both left and right L-marks
+    max_w_pt = max(90.0, (layout.mark_w - 2.3) * PT_PER_IN)
+
+    # Choose safe vertical position inside printable area, outside labels & L-marks
+    if sheet.top_band >= 0.38:
+        # Matless mode: centered cleanly in the top waste strip above the registration box
+        y_in = min(sheet.sheet_h - 0.24, max(layout.mark_top + 0.16, sheet.sheet_h - sheet.top_band + 0.18))
+    elif layout.mark_bottom >= 0.30:
+        # Mat mode with bottom clearance
+        y_in = max(0.18, layout.mark_bottom - 0.14)
+    else:
+        y_in = sheet.sheet_h - 0.20
+    y_pt = y_in * PT_PER_IN
+
+    c.saveState()
+    code_font_sz = 7.0
+    meta_font_sz = 6.2
+    code_w = c.stringWidth(code_txt, "Helvetica-Bold", code_font_sz)
+    meta_w = c.stringWidth(meta_txt, "Helvetica", meta_font_sz) if meta_txt else 0.0
+
+    # Trim metadata if sheet is narrow so we never creep near the corner L-marks
+    if meta_txt and (code_w + meta_w) > max_w_pt:
+        avail_meta = max(0.0, max_w_pt - code_w)
+        trimmed = meta_txt
+        while len(trimmed) > 6 and c.stringWidth(trimmed + "…", "Helvetica", meta_font_sz) > avail_meta:
+            trimmed = trimmed[:-1]
+        meta_txt = (trimmed.rstrip(" ·-") + "…") if len(trimmed) > 6 else ""
+        meta_w = c.stringWidth(meta_txt, "Helvetica", meta_font_sz) if meta_txt else 0.0
+
+    total_w = code_w + meta_w
+    start_x = cx - total_w / 2.0
+
+    c.setFillColorRGB(0.28, 0.33, 0.40)
+    c.setFont("Helvetica-Bold", code_font_sz)
+    c.drawString(start_x, y_pt, code_txt)
+    if meta_txt:
+        c.setFillColorRGB(0.45, 0.50, 0.56)
+        c.setFont("Helvetica", meta_font_sz)
+        c.drawString(start_x + code_w, y_pt, meta_txt)
+    c.restoreState()
+
+
 def generate_print_pdf(
     sheet: SheetSpec,
     label: LabelSpec,
@@ -1190,6 +1249,8 @@ def generate_print_pdf(
     artworks: Dict[str, Dict[str, object]],
     show_cut_lines: bool = False,
     draw_trim_ticks: bool = True,
+    recall_code: Optional[str] = None,
+    recall_meta: str = "",
 ) -> bytes:
     """Generate a true-scale vector Print PDF with embedded full-res artwork + 7mm x 1mm L-marks."""
     buf = io.BytesIO()
@@ -1312,6 +1373,8 @@ def generate_print_pdf(
         _draw_card_trim_ticks(c, sheet, layout)
 
     _draw_l_marks(c, sheet, layout)
+    if recall_code:
+        _draw_recall_stamp(c, sheet, layout, recall_code=recall_code, recall_meta=recall_meta)
     c.showPage()
     c.save()
     return buf.getvalue()
